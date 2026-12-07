@@ -1,0 +1,180 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+
+/* The TV app's palette (crates/joshflix-app/ui/theme.slint). */
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+
+  --color-bg: #0b0d12;
+  --color-raised: #10131a;
+  --color-surface: #151923;
+  --color-surface-2: #1c2230;
+  --color-surface-3: #262d3d;
+  --color-line: #252b38;
+
+  --color-ink: #f2f4f8;
+  --color-muted: #9aa3b2;
+  --color-faint: #868ea0;
+
+  --color-accent: #3d8bff;
+  --color-accent-light: #7db3ff;
+  --color-accent-deep: #1f5fd1;
+
+  --color-success: #34d399;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-bg);
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent-light);
+    outline-offset: 2px;
+  }
+
+  dialog {
+    color: inherit;
+  }
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+@utility pb-safe {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+@utility pl-safe {
+  padding-left: env(safe-area-inset-left);
+}
+
+@utility pr-safe {
+  padding-right: env(safe-area-inset-right);
+}
+
+@utility no-callout {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Subtitles above the custom controls, readable over any picture. */
+video::cue {
+  background-color: rgb(0 0 0 / 0.6);
+  color: #fff;
+  font-family: var(--font-sans);
+  font-size: clamp(1rem, 3.2vw, 2rem);
+  line-height: 1.3;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@utility skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-surface) 25%,
+    var(--color-surface-2) 50%,
+    var(--color-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
+@utility animate-fade-in {
+  animation: fade-in 220ms ease-out both;
+}
+
+/* The player's seek bar: a thin track filled up to the position. */
+.player-scrubber {
+  appearance: none;
+  background: transparent;
+  --scrub-percent: 0%;
+}
+
+.player-scrubber::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--color-accent) var(--scrub-percent),
+    rgb(255 255 255 / 0.25) var(--scrub-percent)
+  );
+}
+
+.player-scrubber::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgb(255 255 255 / 0.25);
+}
+
+.player-scrubber::-moz-range-progress {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--color-accent);
+}
+
+.player-scrubber::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: -6px;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: 0 0 0 4px rgb(61 139 255 / 0.35);
+  transition: transform 120ms ease-out;
+}
+
+.player-scrubber::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 9999px;
+  background: #fff;
+}
+
+.player-scrubber:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+.player-scrubber:disabled {
+  opacity: 0.5;
+}
