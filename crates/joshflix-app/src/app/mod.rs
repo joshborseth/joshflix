@@ -17,6 +17,7 @@ mod search;
 mod settings;
 mod sources;
 mod start;
+mod sync;
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -54,6 +55,8 @@ pub struct Services {
     pub images: ImageLoader,
     pub relay: Relay,
     pub updater: Updater,
+    /// Shares progress, My List and searches with the web server.
+    pub sync: Option<joshflix_core::sync::SyncClient>,
 }
 
 /// Remote keys after mapping in `app.slint`.
@@ -250,6 +253,7 @@ pub struct Controller {
     toast_timer: slint::Timer,
     tick_timer: slint::Timer,
     pub update_available: Option<joshflix_core::update::AvailableUpdate>,
+    sync: sync::SyncCtl,
 }
 
 impl Controller {
@@ -305,6 +309,7 @@ impl Controller {
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
             update_available: None,
+            sync: sync::SyncCtl::default(),
             settings,
             svc,
         }
@@ -358,6 +363,7 @@ impl Controller {
             }
             self.refresh_account_silently();
             self.check_for_update(false);
+            self.sync_soon();
         } else {
             self.show_onboarding();
         }
@@ -398,6 +404,15 @@ impl Controller {
             return;
         }
         register_secrets(&settings);
+        if settings.recent_searches != self.settings.recent_searches {
+            // Searches sync: they go through their own store call.
+            let searches = settings.recent_searches.clone();
+            self.store_write(move |store| store.set_recent_searches(searches), |_, result| {
+                if let Err(e) = result {
+                    tracing::warn!("save recent searches: {e}");
+                }
+            });
+        }
         self.settings = settings.clone();
         let writer = self.settings_writer.get_or_insert_with(|| settings_writer(self.svc.store.clone()));
         if let Err(unsent) = writer.send(settings) {
@@ -420,7 +435,12 @@ impl Controller {
         let store = self.svc.store.clone();
         let task: StoreJob = Box::new(move || {
             let value = job(&store);
-            let _ = slint::invoke_from_event_loop(move || with_controller(|c| done(c, value)));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|c| {
+                    done(c, value);
+                    c.sync_soon();
+                })
+            });
         });
         let writer = self.store_writer.get_or_insert_with(store_writer);
         if let Err(unsent) = writer.send(task) {
@@ -632,6 +652,9 @@ impl Controller {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn on_app_visibility(&mut self, visible: bool) {
         self.backgrounded = !visible;
+        if visible {
+            self.sync_soon();
+        }
         if !visible {
             self.pause_for_background();
         } else if self.player.as_mut().is_some_and(|p| std::mem::take(&mut p.reconnect_on_return)) {
@@ -648,6 +671,7 @@ impl Controller {
         }
         self.player_tick();
         self.resolve_tick();
+        self.sync_tick();
     }
 }
 

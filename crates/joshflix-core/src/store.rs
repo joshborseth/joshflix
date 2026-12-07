@@ -3,12 +3,22 @@
 //! Everything lives in the app's private data directory, which Android
 //! sandboxes per app. Values are JSON so the schema can grow without
 //! migrations: unknown fields are ignored and missing ones take defaults.
+//!
+//! # Sync
+//!
+//! Progress records, My List entries and the recent searches sync between the
+//! TV and the web server (see [`joshflix_protocol::SyncChange`]). Every write
+//! to them also notes the record's key in `changes`, with the time of the
+//! change and a local sequence number. A sync sends the changes after the last
+//! one sent, and applies the other side's changes when they are newer than the
+//! local one for the same key (last writer wins per record). Changes applied
+//! from elsewhere get no sequence number on a client, so they aren't sent back.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 
@@ -20,7 +30,33 @@ use crate::sources::Source;
 const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
 const LIBRARY: TableDefinition<&str, &[u8]> = TableDefinition::new("library");
 const PROGRESS: TableDefinition<&str, &[u8]> = TableDefinition::new("progress");
+/// Sync key → [`ChangeMeta`] JSON.
+const CHANGES: TableDefinition<&str, &[u8]> = TableDefinition::new("changes");
+/// Sync bookkeeping counters.
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const SETTINGS_KEY: &str = "settings";
+/// Last local sequence number handed out.
+const META_SEQ: &str = "seq";
+/// Highest local sequence number the server has confirmed.
+const META_PUSHED: &str = "pushed";
+/// The server's cursor after the last sync.
+const META_CURSOR: &str = "cursor";
+/// Existing records were noted as changes (once, when sync arrived).
+const META_STAMPED: &str = "stamped";
+/// Sync key of the recent searches.
+pub const SEARCHES_KEY: &str = "searches";
+const PROGRESS_PREFIX: &str = "progress/";
+const LIBRARY_PREFIX: &str = "library/";
+
+/// When a synced record last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ChangeMeta {
+    at: u64,
+    /// Local order of the change; 0 for changes applied from the other side
+    /// on a client (never sent back).
+    seq: u64,
+    deleted: bool,
+}
 
 /// Progress below this fraction doesn't count as started.
 pub const STARTED_FRACTION: f64 = 0.02;
@@ -213,16 +249,65 @@ impl Store {
         txn.open_table(SETTINGS)?;
         txn.open_table(LIBRARY)?;
         txn.open_table(PROGRESS)?;
+        txn.open_table(CHANGES)?;
+        txn.open_table(META)?;
         txn.commit()?;
-        Ok(Self { db: Arc::new(db), continue_cache: Arc::default(), progress_generation: Arc::default() })
+        let store = Self { db: Arc::new(db), continue_cache: Arc::default(), progress_generation: Arc::default() };
+        store.stamp_existing()?;
+        Ok(store)
+    }
+
+    /// Note every record written before sync existed, once, so the first sync
+    /// sends them. Each keeps its own time, so a newer copy elsewhere wins.
+    fn stamp_existing(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            if txn.open_table(META)?.get(META_STAMPED)?.is_some() {
+                return Ok(());
+            }
+            let mut stamps: Vec<(String, u64)> = Vec::new();
+            for entry in txn.open_table(PROGRESS)?.iter()? {
+                let (key, value) = entry?;
+                let at = decode::<Progress>(value.value()).map_or(1, |p| p.updated_at.max(1));
+                stamps.push((format!("{PROGRESS_PREFIX}{}", key.value()), at));
+            }
+            for entry in txn.open_table(LIBRARY)?.iter()? {
+                let (key, value) = entry?;
+                let at = decode::<LibraryItem>(value.value()).map_or(1, |l| l.added_at.max(1));
+                stamps.push((format!("{LIBRARY_PREFIX}{}", key.value()), at));
+            }
+            if let Some(settings) = txn.open_table(SETTINGS)?.get(SETTINGS_KEY)?
+                && decode::<Settings>(settings.value()).is_ok_and(|s| !s.recent_searches.is_empty())
+            {
+                stamps.push((SEARCHES_KEY.to_owned(), 1));
+            }
+            for (key, at) in stamps {
+                note_change_at(&txn, &key, at, false, true)?;
+            }
+            txn.open_table(META)?.insert(META_STAMPED, 1)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.get(SETTINGS, SETTINGS_KEY)?.unwrap_or_default())
     }
 
+    /// Save every setting except the recent searches, which sync and change
+    /// only through [`Store::set_recent_searches`] (a copy of the settings
+    /// taken before a sync must not undo what the sync brought).
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        self.put(SETTINGS, SETTINGS_KEY, settings)
+        self.update_settings(|s| {
+            let searches = std::mem::take(&mut s.recent_searches);
+            *s = settings.clone();
+            s.recent_searches = searches;
+        })
+        .map(drop)
+    }
+
+    pub fn set_recent_searches(&self, searches: Vec<String>) -> Result<()> {
+        self.update_settings(|s| s.recent_searches = searches).map(drop)
     }
 
     /// Read-modify-write the settings atomically.
@@ -234,8 +319,13 @@ impl Store {
                 Some(value) => decode(value.value())?,
                 None => Settings::default(),
             };
+            let searches_before = settings.recent_searches.clone();
             change(&mut settings);
             table.insert(SETTINGS_KEY, encode(&settings)?.as_slice())?;
+            drop(table);
+            if settings.recent_searches != searches_before {
+                note_change(&txn, SEARCHES_KEY, false)?;
+            }
             settings
         };
         txn.commit()?;
@@ -293,6 +383,8 @@ impl Store {
     /// one transaction. The record remembers what it moved.
     pub fn save_progress_and_queue(&self, mut progress: Progress, later: &[LaterEpisode]) -> Result<()> {
         let txn = self.db.begin_write()?;
+        let meta_id = progress.video.meta_id.clone();
+        let before = series_snapshot(&txn, &meta_id)?;
         {
             let mut table = txn.open_table(PROGRESS)?;
             let at = now();
@@ -319,6 +411,7 @@ impl Store {
             }
             table.insert(progress.video.video_id().as_str(), encode(&progress)?.as_slice())?;
         }
+        note_series_changes(&txn, &meta_id, &before)?;
         txn.commit()?;
         self.progress_changed();
         Ok(())
@@ -336,6 +429,8 @@ impl Store {
     /// [`Store::unmark_watched`] can undo it. A hidden show stays hidden.
     pub fn mark_watched(&self, template: Progress, earlier: &[Progress], later: &[LaterEpisode]) -> Result<()> {
         let txn = self.db.begin_write()?;
+        let meta_id = template.video.meta_id.clone();
+        let before = series_snapshot(&txn, &meta_id)?;
         {
             let mut table = txn.open_table(PROGRESS)?;
             let series = table_series(&table, &template.video.meta_id)?;
@@ -378,6 +473,7 @@ impl Store {
             }
             table.insert(watched.video.video_id().as_str(), encode(&watched)?.as_slice())?;
         }
+        note_series_changes(&txn, &meta_id, &before)?;
         txn.commit()?;
         self.progress_changed();
         Ok(())
@@ -390,6 +486,7 @@ impl Store {
     /// the show is off Continue Watching stays as it is now.
     pub fn unmark_watched(&self, video: &VideoRef) -> Result<()> {
         let txn = self.db.begin_write()?;
+        let before = series_snapshot(&txn, &video.meta_id)?;
         {
             let mut table = txn.open_table(PROGRESS)?;
             let series = table_series(&table, &video.meta_id)?;
@@ -504,6 +601,7 @@ impl Store {
                 table.insert(newest.video.video_id().as_str(), encode(&newest)?.as_slice())?;
             }
         }
+        note_series_changes(&txn, &video.meta_id, &before)?;
         txn.commit()?;
         self.progress_changed();
         Ok(())
@@ -604,16 +702,241 @@ impl Store {
         let bytes = encode(value)?;
         let txn = self.db.begin_write()?;
         txn.open_table(table)?.insert(key, bytes.as_slice())?;
+        if let Some(sync_key) = sync_key(table, key) {
+            note_change(&txn, &sync_key, false)?;
+        }
         txn.commit()?;
         Ok(())
     }
 
     fn remove(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
-        txn.open_table(table)?.remove(key)?;
+        let existed = txn.open_table(table)?.remove(key)?.is_some();
+        if existed && let Some(sync_key) = sync_key(table, key) {
+            note_change(&txn, &sync_key, true)?;
+        }
         txn.commit()?;
         Ok(())
     }
+
+    // ---- sync ----
+
+    /// Local changes not yet confirmed by the server, oldest first, and the
+    /// sequence number to confirm with [`Store::sync_mark_pushed`].
+    pub fn sync_outgoing(&self) -> Result<(u64, Vec<joshflix_protocol::SyncChange>)> {
+        let pushed = self.meta(META_PUSHED)?;
+        self.sync_changes_since(pushed)
+    }
+
+    /// Every change with a sequence number after `since`, oldest first, and
+    /// the newest sequence number (the cursor for the next call).
+    pub fn sync_changes_since(&self, since: u64) -> Result<(u64, Vec<joshflix_protocol::SyncChange>)> {
+        let txn = self.db.begin_read()?;
+        let changes = txn.open_table(CHANGES)?;
+        let cursor = txn.open_table(META)?.get(META_SEQ)?.map_or(0, |v| v.value());
+        let mut out: Vec<(u64, joshflix_protocol::SyncChange)> = Vec::new();
+        for entry in changes.iter()? {
+            let (key, value) = entry?;
+            let Ok(meta) = decode::<ChangeMeta>(value.value()) else { continue };
+            if meta.seq <= since {
+                continue;
+            }
+            let key = key.value().to_owned();
+            let value = if meta.deleted { None } else { read_sync_value(&txn, &key)? };
+            out.push((meta.seq, joshflix_protocol::SyncChange { key, at: meta.at, value }));
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        Ok((cursor, out.into_iter().map(|(_, c)| c).collect()))
+    }
+
+    /// The server confirmed local changes up to `seq`.
+    pub fn sync_mark_pushed(&self, seq: u64) -> Result<()> {
+        self.set_meta(META_PUSHED, seq)
+    }
+
+    /// The server's cursor after the last sync (0 before the first).
+    pub fn sync_cursor(&self) -> Result<u64> {
+        self.meta(META_CURSOR)
+    }
+
+    pub fn set_sync_cursor(&self, cursor: u64) -> Result<()> {
+        self.set_meta(META_CURSOR, cursor)
+    }
+
+    /// Apply changes made elsewhere, each only when newer than the local
+    /// change to the same record. `relay` gives applied changes a sequence
+    /// number so other devices receive them (the server); a client passes
+    /// `false` so they aren't sent back. Returns how many were applied.
+    pub fn apply_remote(&self, changes: &[joshflix_protocol::SyncChange], relay: bool) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut applied = 0;
+        {
+            for change in changes {
+                let current = txn.open_table(CHANGES)?.get(change.key.as_str())?.and_then(|v| decode::<ChangeMeta>(v.value()).ok());
+                if current.is_some_and(|c| c.at >= change.at) {
+                    continue;
+                }
+                if !write_sync_value(&txn, &change.key, change.value.as_ref())? {
+                    continue;
+                }
+                note_change_at(&txn, &change.key, change.at, change.value.is_none(), relay)?;
+                applied += 1;
+            }
+        }
+        txn.commit()?;
+        if applied > 0 {
+            self.progress_changed();
+        }
+        Ok(applied)
+    }
+
+    fn meta(&self, key: &str) -> Result<u64> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(META)?.get(key)?.map_or(0, |v| v.value()))
+    }
+
+    fn set_meta(&self, key: &str, value: u64) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(META)?.insert(key, value)?;
+        txn.commit()?;
+        Ok(())
+    }
+}
+
+/// The sync key for a record in `table`, if that table syncs.
+fn sync_key(table: TableDefinition<&str, &[u8]>, key: &str) -> Option<String> {
+    match table.name() {
+        "progress" => Some(format!("{PROGRESS_PREFIX}{key}")),
+        "library" => Some(format!("{LIBRARY_PREFIX}{key}")),
+        _ => None,
+    }
+}
+
+/// Note a local change to `key`, now.
+fn note_change(txn: &redb::WriteTransaction, key: &str, deleted: bool) -> Result<()> {
+    let at = now();
+    // Never older than the change it replaces (a clock that stepped back).
+    let previous = txn.open_table(CHANGES)?.get(key)?.and_then(|v| decode::<ChangeMeta>(v.value()).ok()).map_or(0, |c| c.at);
+    note_change_at(txn, key, at.max(previous + 1), deleted, true)
+}
+
+fn note_change_at(txn: &redb::WriteTransaction, key: &str, at: u64, deleted: bool, with_seq: bool) -> Result<()> {
+    let seq = if with_seq {
+        let mut meta = txn.open_table(META)?;
+        let seq = meta.get(META_SEQ)?.map_or(0, |v| v.value()) + 1;
+        meta.insert(META_SEQ, seq)?;
+        seq
+    } else {
+        0
+    };
+    let record = ChangeMeta { at, seq, deleted };
+    txn.open_table(CHANGES)?.insert(key, encode(&record)?.as_slice())?;
+    Ok(())
+}
+
+/// The raw records of one title, by key, inside a write transaction.
+fn series_snapshot(txn: &redb::WriteTransaction, meta_id: &str) -> Result<std::collections::HashMap<String, Vec<u8>>> {
+    let table = txn.open_table(PROGRESS)?;
+    let mut out = std::collections::HashMap::new();
+    if let Some(value) = table.get(meta_id)? {
+        out.insert(meta_id.to_owned(), value.value().to_vec());
+    }
+    let prefix = format!("{meta_id}:");
+    for entry in table.range(prefix.as_str()..)? {
+        let (key, value) = entry?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        out.insert(key.value().to_owned(), value.value().to_vec());
+    }
+    Ok(out)
+}
+
+/// Note every record of a title that a transaction wrote or removed.
+fn note_series_changes(
+    txn: &redb::WriteTransaction,
+    meta_id: &str,
+    before: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    let after = series_snapshot(txn, meta_id)?;
+    for (key, value) in &after {
+        if before.get(key) != Some(value) {
+            note_change(txn, &format!("{PROGRESS_PREFIX}{key}"), false)?;
+        }
+    }
+    for key in before.keys().filter(|k| !after.contains_key(*k)) {
+        note_change(txn, &format!("{PROGRESS_PREFIX}{key}"), true)?;
+    }
+    Ok(())
+}
+
+fn read_sync_value(txn: &redb::ReadTransaction, key: &str) -> Result<Option<serde_json::Value>> {
+    let raw = if let Some(id) = key.strip_prefix(PROGRESS_PREFIX) {
+        txn.open_table(PROGRESS)?.get(id)?.map(|v| v.value().to_vec())
+    } else if let Some(id) = key.strip_prefix(LIBRARY_PREFIX) {
+        txn.open_table(LIBRARY)?.get(id)?.map(|v| v.value().to_vec())
+    } else if key == SEARCHES_KEY {
+        let settings: Settings = match txn.open_table(SETTINGS)?.get(SETTINGS_KEY)? {
+            Some(v) => decode(v.value())?,
+            None => Settings::default(),
+        };
+        return Ok(Some(serde_json::json!(settings.recent_searches)));
+    } else {
+        None
+    };
+    Ok(raw.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+}
+
+/// Write a record from elsewhere. Returns false (skipped) for unknown keys
+/// and values this build can't read.
+fn write_sync_value(txn: &redb::WriteTransaction, key: &str, value: Option<&serde_json::Value>) -> Result<bool> {
+    if let Some(id) = key.strip_prefix(PROGRESS_PREFIX) {
+        let mut table = txn.open_table(PROGRESS)?;
+        match value {
+            Some(v) => {
+                let Ok(progress) = serde_json::from_value::<Progress>(v.clone()) else { return Ok(false) };
+                if progress.video.video_id() != id {
+                    return Ok(false);
+                }
+                table.insert(id, encode(&progress)?.as_slice())?;
+            }
+            None => {
+                table.remove(id)?;
+            }
+        }
+    } else if let Some(id) = key.strip_prefix(LIBRARY_PREFIX) {
+        let mut table = txn.open_table(LIBRARY)?;
+        match value {
+            Some(v) => {
+                let Ok(item) = serde_json::from_value::<LibraryItem>(v.clone()) else { return Ok(false) };
+                if item.id != id {
+                    return Ok(false);
+                }
+                table.insert(id, encode(&item)?.as_slice())?;
+            }
+            None => {
+                table.remove(id)?;
+            }
+        }
+    } else if key == SEARCHES_KEY {
+        let searches: Vec<String> = match value {
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(list) => list,
+                Err(_) => return Ok(false),
+            },
+            None => Vec::new(),
+        };
+        let mut table = txn.open_table(SETTINGS)?;
+        let mut settings: Settings = match table.get(SETTINGS_KEY)? {
+            Some(v) => decode(v.value())?,
+            None => Settings::default(),
+        };
+        settings.recent_searches = searches;
+        table.insert(SETTINGS_KEY, encode(&settings)?.as_slice())?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Every progress record of one title: the key `tt123` (a movie) and the
@@ -1125,6 +1448,87 @@ mod tests {
         assert_eq!(ids, ["tt3:2:1", "tt1:1:2"]);
         assert_eq!(rows[1].resume_position(), Some(300.0));
         assert!(store.progress(&VideoRef::episode("tt1", 1, 1)).unwrap().unwrap().is_watched());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn sync_keys(changes: &[joshflix_protocol::SyncChange]) -> Vec<String> {
+        let mut keys: Vec<String> = changes.iter().map(|c| c.key.clone()).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn writes_are_noted_for_sync_and_confirmed() {
+        let (store, dir) = temp_store();
+        let e = |n| VideoRef::episode("tt1", 1, n);
+        store.save_progress_and_queue(progress(e(1), 1000.0, 1000.0), &later("tt1", &[(1, 2)])).unwrap();
+        store.update_settings(|s| s.recent_searches = vec!["dune".into()]).unwrap();
+        let (seq, changes) = store.sync_outgoing().unwrap();
+        assert_eq!(sync_keys(&changes), ["progress/tt1:1:1", "progress/tt1:1:2", "searches"]);
+        assert_eq!(changes.iter().find(|c| c.key == "searches").unwrap().value, Some(serde_json::json!(["dune"])));
+        store.sync_mark_pushed(seq).unwrap();
+        assert!(store.sync_outgoing().unwrap().1.is_empty());
+        // Unmarking removes the queued Up next: a deletion.
+        store.unmark_watched(&e(1)).unwrap();
+        let (_, changes) = store.sync_outgoing().unwrap();
+        assert_eq!(sync_keys(&changes), ["progress/tt1:1:1", "progress/tt1:1:2"]);
+        assert!(changes.iter().all(|c| c.value.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remote_changes_apply_when_newer_and_are_not_sent_back() {
+        let (tv, dir) = temp_store();
+        let (server, dir2) = temp_store();
+        let movie = VideoRef::movie("tt5");
+        tv.save_progress(progress(movie.clone(), 600.0, 6000.0)).unwrap();
+        let (_, changes) = tv.sync_outgoing().unwrap();
+        assert_eq!(server.apply_remote(&changes, true).unwrap(), 1);
+        assert_eq!(server.progress(&movie).unwrap().unwrap().position_secs, 600.0);
+        assert_eq!(server.continue_watching(10).unwrap().len(), 1);
+        // The server relays it to other devices…
+        let (cursor, relayed) = server.sync_changes_since(0).unwrap();
+        assert_eq!(sync_keys(&relayed), ["progress/tt5"]);
+        // …and an older copy doesn't overwrite a newer one.
+        pause();
+        server.save_progress(progress(movie.clone(), 900.0, 6000.0)).unwrap();
+        assert_eq!(server.apply_remote(&changes, true).unwrap(), 0);
+        assert_eq!(server.progress(&movie).unwrap().unwrap().position_secs, 900.0);
+        // The TV takes the newer one without queuing it to send back.
+        let (_, newer) = server.sync_changes_since(cursor).unwrap();
+        tv.sync_mark_pushed(tv.sync_outgoing().unwrap().0).unwrap();
+        assert_eq!(tv.apply_remote(&newer, false).unwrap(), 1);
+        assert_eq!(tv.progress(&movie).unwrap().unwrap().position_secs, 900.0);
+        assert!(tv.sync_outgoing().unwrap().1.is_empty());
+        // Deletions travel too.
+        server.remove_progress(&movie).unwrap();
+        let (_, deleted) = server.sync_changes_since(cursor).unwrap();
+        tv.apply_remote(&deleted, false).unwrap();
+        assert!(tv.progress(&movie).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[test]
+    fn records_from_before_sync_are_sent_once() {
+        let dir = std::env::temp_dir().join(format!("joshflix-store-test-{}-stamp", std::process::id()));
+        let path = dir.join("db.redb");
+        {
+            let store = Store::open(&path).unwrap();
+            store.save_progress(progress(VideoRef::movie("tt7"), 100.0, 6000.0)).unwrap();
+            // Pretend this data predates sync: forget the change log.
+            let txn = store.db.begin_write().unwrap();
+            txn.delete_table(CHANGES).unwrap();
+            txn.open_table(META).unwrap().remove(META_STAMPED).unwrap();
+            txn.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let (seq, changes) = store.sync_outgoing().unwrap();
+        assert_eq!(sync_keys(&changes), ["progress/tt7"]);
+        store.sync_mark_pushed(seq).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(store.sync_outgoing().unwrap().1.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

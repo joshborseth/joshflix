@@ -28,6 +28,13 @@
 //! | `POST` | [`SCREEN_PATH`] | none | [`ScreenReport`] → [`ScreenReportResponse`] |
 //! | `GET` | [`SCREEN_FEED_PATH`] | none | WebSocket of [`ScreenFeedFrame`] JSON text frames |
 //! | `GET` | `/healthz` | none | → `ok` |
+//!
+//! The web server (`joshflix-web`, on another home computer) adds one endpoint
+//! the TV uses to share watch progress, My List and recent searches:
+//!
+//! | Method | Path | Auth | Body / Response |
+//! | --- | --- | --- | --- |
+//! | `POST` | [`SYNC_PATH`] | `Authorization: Bearer <sync token>` | [`SyncRequest`] → [`SyncResponse`] |
 
 use serde::{Deserialize, Serialize};
 
@@ -219,6 +226,48 @@ pub enum ScreenFeedFrame {
         /// theirs.
         color: Option<String>,
     },
+}
+
+/// Path of the web server's sync endpoint.
+pub const SYNC_PATH: &str = "/api/v1/sync";
+
+/// One record changed on a device. Keys:
+///
+/// - `progress/<video id>`: a watch progress record (`tt123` or `tt123:1:2`).
+/// - `library/<title id>`: a My List entry.
+/// - `searches`: the recent searches, newest first.
+///
+/// The newest `at` wins per key. `value` is `None` when the record was removed.
+/// Values are the store's own JSON records; Comet links in them carry
+/// [`COMET_CONFIG_PLACEHOLDER`] instead of the device's Real-Debrid config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncChange {
+    pub key: String,
+    /// When the change was made, in ms since the Unix epoch.
+    pub at: u64,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+}
+
+/// Stands in for the Real-Debrid config segment of Comet playback links, so
+/// API keys never travel in synced records.
+pub const COMET_CONFIG_PLACEHOLDER: &str = "{comet-config}";
+
+/// `POST /api/v1/sync`: the device's changes since its last sync, and the
+/// server cursor it last saw.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SyncRequest {
+    /// The `cursor` from the last [`SyncResponse`], or 0 the first time.
+    pub since: u64,
+    pub changes: Vec<SyncChange>,
+}
+
+/// The server's changes after `since` (including ones other devices made),
+/// and the cursor to send next time.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SyncResponse {
+    pub cursor: u64,
+    pub changes: Vec<SyncChange>,
 }
 
 #[cfg(test)]

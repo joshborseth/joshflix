@@ -48,6 +48,22 @@ pub const DEFAULT_SERVER: &str = match option_env!("JOSHFLIX_SERVER_URL") {
     None => "http://127.0.0.1:8788",
 };
 
+/// The web server's sync endpoint (`joshflix-web` on the home LAN) and its
+/// token, set at build time from `.local/relay.env` by `cargo xtask apk`, or
+/// at runtime with the same env vars. Without both, nothing syncs.
+const DEFAULT_SYNC_URL: Option<&str> = option_env!("JOSHFLIX_SYNC_URL");
+const DEFAULT_SYNC_TOKEN: Option<&str> = option_env!("JOSHFLIX_SYNC_TOKEN");
+
+fn sync_client(http: &Http) -> Option<joshflix_core::sync::SyncClient> {
+    let pick = |var: &str, built: Option<&str>| {
+        std::env::var(var).ok().or_else(|| built.map(str::to_owned)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    };
+    let url = pick("JOSHFLIX_SYNC_URL", DEFAULT_SYNC_URL)?;
+    let token = pick("JOSHFLIX_SYNC_TOKEN", DEFAULT_SYNC_TOKEN)?;
+    tracing::info!("sync with {url}");
+    Some(joshflix_core::sync::SyncClient::new(http.clone(), url, token))
+}
+
 /// Development overrides from `<data dir>/dev.env` (`JOSHFLIX_*=value` lines).
 /// The file lives in app-private storage, so on Android only adb root or
 /// run-as can create it. Must run before any other thread starts.
@@ -95,6 +111,7 @@ pub fn run(platform: Rc<dyn Platform>) -> Result<(), String> {
         images: ImageLoader::new(http.clone(), platform.cache_dir().join("artwork")),
         relay: Relay::new(http.clone(), server.clone()),
         updater: Updater::new(http.clone(), server),
+        sync: sync_client(&http),
         store,
         http,
     };

@@ -15,6 +15,7 @@ A native Android TV app for movies and shows, written entirely in Rust. It takes
 - **Sources:** ElfHosted's public Comet with your Real-Debrid key. Cached sources (⚡) start instantly through Comet's redirect. Uncached ones resolve on the TV with live Real-Debrid download progress.
 - **Subtitles:** the file's own tracks plus Stremio's keyless OpenSubtitles service.
 - **Key pairing, updates and screen colors:** a small private relay on your home network (`crates/joshflix-relay`).
+- **Web app:** watch in a browser on a phone or computer, on your tailnet. A Rust server (`crates/joshflix-web`) turns streams into HLS with ffmpeg; the browser app (`web/`) is built with [Foldkit](https://foldkit.dev) on Effect. The TV and the web app share watch progress, My List and recent searches ([deploy/web/README.md](deploy/web/README.md)).
 
 ## Features
 
@@ -53,6 +54,8 @@ Screenshots of the first desktop build are in [docs/screenshots](docs/screenshot
 | `crates/joshflix-player` | Our own libmpv FFI (loaded at runtime), the OpenGL render bridge, and attaching mpv to an Android surface. Its `PlayerEvent`s and `Track`s are shared with ExoPlayer's bridge (`crates/joshflix-app/src/exo.rs`). |
 | `crates/joshflix-protocol` | Wire types shared by the app and the relay. |
 | `crates/joshflix-relay` | The private pairing, update, TV log and screen colors server ([deploy/README.md](deploy/README.md)). |
+| `crates/joshflix-web` | The web app's server: the JSON API, HLS playback through ffmpeg, and sync with the TV ([deploy/web/README.md](deploy/web/README.md)). |
+| `web/` | The browser app (Foldkit + Effect, TypeScript). Its API contract is [web/API.md](web/API.md). |
 | `xtask` | `cargo xtask`: APK builds without Gradle, install and run over adb, publishing updates ([android/README.md](android/README.md)). |
 | `android/` | Manifest, resources, `version.toml`, the Java activity and ExoPlayer bridge (`java/com/joshflix/tv`), and Media3's FFmpeg audio decoder (`java/androidx/media3/decoder/ffmpeg`, `jni/`). |
 
@@ -121,7 +124,8 @@ TVs check the relay from Settings → About, and automatically on launch. They d
 - The Real-Debrid key is stored only on the TV (app-private storage). It is sent to Real-Debrid, and to ElfHosted's Comet as part of its config URL, because Comet resolves cached streams for you.
 - The relay never stores keys. It holds a key in memory until the TV collects it, then forgets it. It only answers LAN and Tailscale addresses.
 - While a video plays, the TV tells the relay its title and whether it is playing. While the lights app listens, it also sends a 48×27 copy of the picture about once a second. The relay keeps only the color and the title, in memory.
-- Nothing else leaves the TV except requests to Cinemeta, OpenSubtitles and the artwork CDN.
+- Nothing else leaves the TV except requests to Cinemeta, OpenSubtitles and the artwork CDN, and, when the TV was built with a sync address, its watch progress, My List and recent searches to your own web server on the LAN. Comet links in those records carry a placeholder instead of the key.
+- The web server keeps its own Real-Debrid key, entered once in the browser, in its database on the server. It answers browsers only through `tailscale serve`.
 
 ## License
 

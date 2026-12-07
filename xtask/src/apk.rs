@@ -385,6 +385,12 @@ fn cargo_build(
     if let Some(server) = server {
         cmd.env(SERVER_VAR, server);
     }
+    // Optional: sync with the web server (see `joshflix_app::sync_client`).
+    for var in SYNC_VARS {
+        if let Some(value) = local_setting(var)? {
+            cmd.env(var, value);
+        }
+    }
     if !debug {
         cmd.arg("--release");
     }
@@ -562,6 +568,26 @@ fn relay_url(debug: bool) -> Result<Option<String>> {
              `{SERVER_VAR}=http://<relay-host>:8788` in {}",
             env_file.display()
         ),
+    }
+}
+
+/// Web server sync settings compiled into the app when set.
+const SYNC_VARS: [&str; 2] = ["JOSHFLIX_SYNC_URL", "JOSHFLIX_SYNC_TOKEN"];
+
+/// `var` from the environment, else its line in `.local/relay.env`.
+fn local_setting(var: &str) -> Result<Option<String>> {
+    if let Ok(value) = std::env::var(var) {
+        return Ok(Some(value.trim().to_owned()).filter(|v| !v.is_empty()));
+    }
+    let env_file = workspace_root().join(".local/relay.env");
+    match std::fs::read_to_string(&env_file) {
+        Ok(text) => Ok(text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&format!("{var}=")))
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", env_file.display())),
     }
 }
 

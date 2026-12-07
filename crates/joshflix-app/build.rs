@@ -22,4 +22,6 @@ fn main() {
         println!("cargo:rustc-env=JOSHFLIX_VERSION_NAME={name}");
     }
     println!("cargo:rerun-if-env-changed=JOSHFLIX_SERVER_URL");
+    println!("cargo:rerun-if-env-changed=JOSHFLIX_SYNC_URL");
+    println!("cargo:rerun-if-env-changed=JOSHFLIX_SYNC_TOKEN");
 }

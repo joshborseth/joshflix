@@ -1,0 +1,25 @@
+[package]
+name = "joshflix-web"
+description = "Joshflix in the browser: API, HLS playback through ffmpeg, and sync with the TV"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+joshflix-core.workspace = true
+joshflix-protocol.workspace = true
+axum = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["signal", "process", "io-util"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand.workspace = true
+sha2.workspace = true
+url.workspace = true
+tower-http = { version = "0.6.11", default-features = false, features = ["fs"] }
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5.3", default-features = false, features = ["util"] }

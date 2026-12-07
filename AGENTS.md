@@ -21,6 +21,14 @@ Several threads release in parallel. Right before you build:
 
 Build and publish from the main checkout. Its `.local/` holds the release keystore and `relay.env` (the relay URL built into release APKs). `cargo xtask apk` without the keystore silently makes a new key whose APKs can't update the installed app.
 
+## Web app
+
+The web app is `crates/joshflix-web` (Rust, axum) plus `web/` (Foldkit on Effect; read its `web/AGENTS.md` and `web/API.md`). It runs on a separate home server (`JOSHFLIX_WEB_HOST` in the main checkout's `.local/relay.env`), behind `tailscale serve`; deploy with `deploy/web/deploy.sh` ([deploy/web/README.md](deploy/web/README.md)). It shares `joshflix-core`'s `Store` with the TV, so Continue Watching, Mark as watched and Up next behave the same in both.
+
+Sync: every progress, My List and recent-searches write in `Store` notes a change (`changes` table); `joshflix_core::sync` sends them and applies the server's newer ones. Keep new writes to those tables inside `Store` so they get noted. Searches change only through `Store::set_recent_searches` (or `update_settings`); `save_settings` leaves them alone so an old settings copy can't undo a sync.
+
+Test playback changes on that server against local files: a mock Comet and Real-Debrid (`JOSHFLIX_COMET_URL`, `JOSHFLIX_RD_API_BASE`) that redirect to a Range-capable file server, then fetch `init.mp4` and segments and check their timestamps with ffprobe, including after a far seek. The server logs `probed` (codecs and the copy or transcode choice), `ffmpeg started` and `ready in X s` for every play.
+
 ## Start times
 
 Every playback logs its start in the TV log: `sources for <id>: N in X s` (Comet), `stream resolved in X s` (`0.0 s` when the link was ready ahead), `play … · ExoPlayer` (or `· mpv`), `file loaded after X s` (the player read the file's tracks) and `first frame after X s, Y s after Play`. Compare those before and after any change to how playback starts. `exo:` lines name ExoPlayer's video and audio decoders, the formats (HDR transfer, Dolby Vision codec strings) and the audio output (`(passthrough)` when Dolby or DTS goes to the TV undecoded). `ExoPlayer can't play this (…); continuing with mpv` marks a fallback.

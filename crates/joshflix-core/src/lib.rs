@@ -9,6 +9,7 @@
 //! - [`subtitles`]: subtitle lists from the keyless OpenSubtitles v3 service.
 //! - [`store`]: on-device settings, My List and watch progress (redb).
 //! - [`pairing`] and [`update`]: the private relay on the home network.
+//! - [`sync`]: sharing progress, My List and searches with the web server.
 //! - [`images`]: poster/backdrop download, disk cache and downscaled decode.
 //!
 //! Every network call goes through one [`http::Http`] client (rustls with the
@@ -27,6 +28,7 @@ pub mod release;
 pub mod store;
 pub mod sources;
 pub mod subtitles;
+pub mod sync;
 pub mod update;
 
 pub use error::{CoreError, Result};
