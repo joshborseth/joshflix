@@ -32,8 +32,8 @@ pub const GENRES: &[&str] = &[
     "Western",
 ];
 
-/// The catalogs Cinemeta serves for both movies and series.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The catalogs Cinemeta serves for both movies and series, and the relay's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatalogId {
     /// "Popular".
     Top,
@@ -41,6 +41,9 @@ pub enum CatalogId {
     Year,
     /// "Featured" / top rated.
     ImdbRating,
+    /// One the relay builds (an ID from `joshflix_protocol::catalogs`), in
+    /// Cinemeta's format: fetch it with [`Cinemeta::relay`].
+    Relay(&'static str),
 }
 
 impl CatalogId {
@@ -49,7 +52,12 @@ impl CatalogId {
             Self::Top => "top",
             Self::Year => "year",
             Self::ImdbRating => "imdbRating",
+            Self::Relay(id) => id,
         }
+    }
+
+    pub fn is_relay(self) -> bool {
+        matches!(self, Self::Relay(_))
     }
 }
 
@@ -206,10 +214,13 @@ impl MetaDetail {
     }
 }
 
-/// Cinemeta client.
+/// Cinemeta client. [`Cinemeta::relay`] makes one for the relay's catalogs,
+/// which use the same format.
 #[derive(Clone)]
 pub struct Cinemeta {
     http: Http,
+    /// Named in error messages.
+    service: &'static str,
     base: String,
     /// Where browse catalogs are kept, so a cold start can show them at once.
     cache_dir: Option<std::path::PathBuf>,
@@ -223,8 +234,17 @@ impl Cinemeta {
     pub fn with_base(http: Http, base: impl Into<String>) -> Self {
         Self {
             http,
+            service: SERVICE,
             base: base.into().trim_end_matches('/').to_owned(),
             cache_dir: None,
+        }
+    }
+
+    /// The relay's catalogs ([`CatalogId::Relay`]) at `base`, the relay's URL.
+    pub fn relay(http: Http, base: impl Into<String>) -> Self {
+        Self {
+            service: "The Joshflix relay",
+            ..Self::with_base(http, base)
         }
     }
 
@@ -255,7 +275,7 @@ impl Cinemeta {
     /// One catalog page (Cinemeta pages hold up to 50–100 items).
     pub async fn catalog(&self, query: &CatalogQuery) -> Result<Vec<MetaPreview>> {
         let url = format!("{}{}", self.base, query.path());
-        let page: RawCatalog = self.http.get_json(SERVICE, &url).await?;
+        let page: RawCatalog = self.http.get_json(self.service, &url).await?;
         let mut seen = std::collections::HashSet::new();
         let metas: Vec<MetaPreview> = page
             .metas
@@ -282,12 +302,12 @@ impl Cinemeta {
     /// Full details, including episodes for series.
     pub async fn meta(&self, kind: MediaKind, id: &str) -> Result<MetaDetail> {
         let url = format!("{}/meta/{}/{}.json", self.base, kind.as_str(), encode_component(id));
-        let raw: RawMetaResponse = self.http.get_json(SERVICE, &url).await?;
+        let raw: RawMetaResponse = self.http.get_json(self.service, &url).await?;
         let raw = raw
             .meta
-            .ok_or_else(|| crate::CoreError::decode(SERVICE, "missing meta"))?;
+            .ok_or_else(|| crate::CoreError::decode(self.service, "missing meta"))?;
         raw.into_detail(kind)
-            .ok_or_else(|| crate::CoreError::decode(SERVICE, "meta without id or name"))
+            .ok_or_else(|| crate::CoreError::decode(self.service, "meta without id or name"))
     }
 }
 
@@ -502,6 +522,10 @@ mod tests {
                 .skip(100)
                 .path(),
             "/catalog/series/top/genre=Sci-Fi&skip=100.json"
+        );
+        assert_eq!(
+            CatalogQuery::new(MediaKind::Movie, CatalogId::Relay("romcom")).skip(40).path(),
+            "/catalog/movie/romcom/skip=40.json"
         );
         assert_eq!(
             CatalogQuery::search(MediaKind::Movie, "the office & co").path(),

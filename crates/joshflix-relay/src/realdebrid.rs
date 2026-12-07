@@ -1,6 +1,6 @@
 //! The one Real-Debrid call the relay makes: `GET /user` to check a key.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -26,22 +26,11 @@ struct User {
 
 impl RealDebrid {
     pub fn new(base: &str, timeout: Duration) -> Result<Self, reqwest::Error> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        // The ring provider always supports the default protocol versions.
-        .expect("ring supports TLS 1.2 and 1.3")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("joshflix-relay/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let client = crate::https_client(|builder| {
+            builder
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+        })?;
         Ok(Self {
             client,
             base: base.trim_end_matches('/').to_owned(),

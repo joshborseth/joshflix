@@ -109,7 +109,7 @@ impl Controller {
         let hint = if s.query.trim().len() == 1 {
             "Type at least two letters to search movies and shows."
         } else if s.searching == 0 && !has_results && s.query.trim().is_empty() {
-            "Couldn't load popular titles. Check the TV's internet connection, or type to search."
+            "Couldn't load trending titles. Check the TV's internet connection, or type to search."
         } else if s.searching == 0 && !has_results {
             "No matches. Try a different spelling."
         } else {
@@ -135,10 +135,10 @@ impl Controller {
     fn run_search(&mut self) {
         let query = self.search.query.trim().to_owned();
         use joshflix_core::cinemeta::{CatalogId, CatalogQuery};
-        // Under two letters: popular titles, so the screen is never empty.
+        // Under two letters: trending titles, so the screen is never empty.
         let popular = query.len() < 2;
         // Already showing them (typing a first letter, or deleting back to one): keep them.
-        let showing_popular = self.search.rows.first().is_some_and(|r| r.title == "Popular Movies")
+        let showing_popular = self.search.rows.first().is_some_and(|r| r.title == "Trending Movies")
             && self.search.rows.iter().any(|r| r.loading || r.is_navigable());
         if popular && showing_popular {
             self.push_search();
@@ -148,8 +148,8 @@ impl Controller {
         let generation = self.search.generation;
         let queries = if popular {
             [
-                ("Popular Movies", CatalogQuery::new(MediaKind::Movie, CatalogId::Top)),
-                ("Popular Shows", CatalogQuery::new(MediaKind::Series, CatalogId::Top)),
+                ("Trending Movies", CatalogQuery::new(MediaKind::Movie, CatalogId::Relay(joshflix_protocol::catalogs::TRENDING))),
+                ("Trending Shows", CatalogQuery::new(MediaKind::Series, CatalogId::Relay(joshflix_protocol::catalogs::TRENDING))),
             ]
         } else {
             [("Movies", CatalogQuery::search(MediaKind::Movie, &query)), ("Shows", CatalogQuery::search(MediaKind::Series, &query))]
@@ -163,7 +163,7 @@ impl Controller {
         self.search.searching = 2;
         self.push_search();
         for (index, (_, q)) in queries.into_iter().enumerate() {
-            let cinemeta = self.svc.cinemeta.clone();
+            let cinemeta = self.svc.catalogs_for(&q);
             let fetch = async move {
                 // Home keeps these catalogs on disk: no wait for the network.
                 if popular && let Some(saved) = cinemeta.cached_catalog(&q).await {
@@ -179,7 +179,7 @@ impl Controller {
                 let noun = if index == 0 { "movies" } else { "shows" };
                 let (items, empty_text) = match result {
                     Ok(found) => (found.iter().take(30).map(RowItem::from_meta).collect::<Vec<_>>(), format!("No {noun} found")),
-                    Err(e) if popular => (Vec::new(), format!("Couldn't load popular {noun}. {e}")),
+                    Err(e) if popular => (Vec::new(), format!("Couldn't load trending {noun}. {e}")),
                     Err(e) => (Vec::new(), format!("Couldn't search {noun}. {e}")),
                 };
                 let Some(row) = c.search.rows.get_mut(index) else { return };

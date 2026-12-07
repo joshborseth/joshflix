@@ -1,7 +1,7 @@
 //! Private relay server for Joshflix.
 //!
 //! The relay runs on a home computer and is reachable only from the home LAN and
-//! the tailnet. It never needs to be exposed to the internet. It has four jobs,
+//! the tailnet. It never needs to be exposed to the internet. It has five jobs,
 //! both described by the wire contract in [`joshflix_protocol`]:
 //!
 //! 1. **Real-Debrid key pairing.** Typing a 40-character API key with a TV
@@ -18,6 +18,9 @@
 //! 4. **Screen colors.** While a video plays, the TV posts a tiny copy of the
 //!    picture to [`screen`], which streams the color it reads as
 //!    ([`palette`]) on a read-only WebSocket for the house lights.
+//! 5. **Catalogs.** [`catalogs`] builds the TV's browse rows (trending,
+//!    critically acclaimed, classic rom-coms, popular on each streaming
+//!    service) from keyless sources and serves them in Cinemeta's format.
 //!
 //! # Design
 //!
@@ -42,6 +45,7 @@
 //! [`router`] builds the whole app from a [`Config`], so tests can run it
 //! without environment variables.
 
+pub mod catalogs;
 pub mod logs;
 pub mod netguard;
 pub mod pairing;
@@ -100,6 +104,8 @@ pub struct Config {
     pub submit_limit: ratelimit::Limit,
     /// Timeout for calls to Real-Debrid.
     pub rd_timeout: Duration,
+    /// Where the browse catalogs come from.
+    pub catalog_sources: catalogs::Sources,
 }
 
 impl Config {
@@ -122,6 +128,7 @@ impl Config {
                 per: Duration::from_secs(60),
             },
             rd_timeout: Duration::from_secs(10),
+            catalog_sources: catalogs::Sources::default(),
         }
     }
 
@@ -158,6 +165,34 @@ impl Config {
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
     }
+
+    /// Directory holding the built catalogs and the titles' Cinemeta details.
+    pub fn catalogs_dir(&self) -> PathBuf {
+        self.data_dir.join("catalogs")
+    }
+}
+
+/// An HTTPS client using the ring provider and Mozilla's roots, with the
+/// relay's user agent; `configure` adds timeouts and redirect rules.
+pub(crate) fn https_client(
+    configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    // The ring provider always supports the default protocol versions.
+    .expect("ring supports TLS 1.2 and 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    configure(
+        reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .user_agent(concat!("joshflix-relay/", env!("CARGO_PKG_VERSION"))),
+    )
+    .build()
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -180,12 +215,25 @@ struct Inner {
     logs_lock: tokio::sync::Mutex<()>,
     /// What plays on the TV and its colors.
     screen: screen::Screen,
+    /// The TV's browse rows.
+    catalogs: catalogs::Catalogs,
 }
 
 impl AppState {
     /// Builds the state, including the HTTPS client used to reach Real-Debrid.
     pub fn new(config: Config) -> Result<Self, reqwest::Error> {
         let rd = realdebrid::RealDebrid::new(&config.rd_api_base, config.rd_timeout)?;
+        let catalog_client = https_client(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::limited(3))
+        })?;
+        let catalogs = catalogs::Catalogs::new(
+            config.catalog_sources.clone(),
+            catalog_client,
+            config.catalogs_dir(),
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 create_limiter: ratelimit::RateLimiter::new(config.create_limit),
@@ -193,6 +241,7 @@ impl AppState {
                 pairings: Mutex::new(HashMap::new()),
                 logs_lock: tokio::sync::Mutex::new(()),
                 screen: screen::Screen::default(),
+                catalogs,
                 rd,
                 config,
             }),
@@ -201,6 +250,24 @@ impl AppState {
 
     pub fn config(&self) -> &Config {
         &self.inner.config
+    }
+
+    pub fn catalogs(&self) -> &catalogs::Catalogs {
+        &self.inner.catalogs
+    }
+
+    /// Rebuilds old catalogs now and then every half hour, until the runtime
+    /// shuts down. While a catalog has never been built (its source failed on
+    /// the first try), it tries again every two minutes.
+    pub fn spawn_catalog_refresher(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                state.inner.catalogs.refresh(false).await;
+                let wait = if state.inner.catalogs.missing() > 0 { 2 * 60 } else { 30 * 60 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+        })
     }
 
     fn pairings(&self) -> MutexGuard<'_, HashMap<String, pairing::Pairing>> {
@@ -281,6 +348,8 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(screen::MAX_REPORT_BYTES)),
         )
         .route(SCREEN_FEED_PATH, get(screen::feed))
+        .route("/catalog/{kind}/{file}", get(catalogs::catalog))
+        .route("/catalog/{kind}/{id}/{extra}", get(catalogs::catalog_page))
         .fallback(|| async {
             api_error(
                 axum::http::StatusCode::NOT_FOUND,

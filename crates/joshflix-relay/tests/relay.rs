@@ -901,3 +901,206 @@ async fn streams_screen_colors_to_listeners() {
     let ScreenFeedFrame::ScreenColors { color, .. } = serde_json::from_str(&text).expect("frame json");
     assert_eq!(color, None);
 }
+
+/// Fake catalog sources: Cinemeta, two TMDB services (the first broken), the
+/// streaming services and Wikidata. Counts every request.
+async fn spawn_fake_catalog_sources() -> (joshflix_relay::catalogs::Sources, Arc<AtomicUsize>) {
+    use axum::extract::Path;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let count = move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    };
+    let meta = {
+        let count = count.clone();
+        move |Path((_kind, file)): Path<(String, String)>| {
+            count();
+            async move {
+                let id = file.trim_end_matches(".json").to_owned();
+                let meta = match id.as_str() {
+                    "tt0000404" => serde_json::Value::Null,
+                    // Not out yet.
+                    "tt0000099" => json!({"id": id, "name": "Next Year", "released": "2999-01-01T00:00:00.000Z"}),
+                    // A reality show.
+                    "tt0000050" => json!({"id": id, "name": "Island Dates", "genres": ["Reality-TV"], "releaseInfo": "2024–"}),
+                    // Ended long ago.
+                    "tt0002501" => json!({"id": id, "name": "Old Favorite", "releaseInfo": "1998–2003"}),
+                    // Badly rated.
+                    "tt0000202" => json!({"id": id, "name": "Cartoon", "imdbRating": "5.3", "releaseInfo": "2022–"}),
+                    _ => json!({
+                        "id": id, "name": format!("Title {id}"), "poster": format!("https://img/{id}"),
+                        "released": "2001-01-01T00:00:00.000Z", "genres": ["Drama"], "videos": [{"id": "x"}],
+                        "releaseInfo": "2020–", "imdbRating": "8.1",
+                    }),
+                };
+                Json(json!({ "meta": meta }))
+            }
+        }
+    };
+    let streaming = {
+        let count = count.clone();
+        move |Path((kind, file)): Path<(String, String)>| {
+            count();
+            async move {
+                let code = file.trim_end_matches(".json");
+                let base = match code { "nfx" => 1000, "hbm" => 2000, "dnp" => 3000, "amp" => 4000, _ => 5000 };
+                let base = if kind == "series" { base + 500 } else { base };
+                let mut metas: Vec<_> = (0..5).map(|i| json!({"id": format!("tt{:07}", base + i)})).collect();
+                if code == "nfx" && kind == "series" {
+                    metas.insert(0, json!({"id": "tt0000050"}));
+                }
+                Json(json!({ "metas": metas }))
+            }
+        }
+    };
+    let tmdb_first = {
+        let count = count.clone();
+        move |Path((_kind, _file)): Path<(String, String)>| {
+            count();
+            async move {
+                let mut metas: Vec<_> = (0..12).map(|i| json!({"id": format!("tmdb:{i}"), "imdb_id": format!("tt{:07}", 100 + i)})).collect();
+                metas.push(json!({"id": "tmdb:99", "imdb_id": "tt0000099"}));
+                metas.push(json!({"id": "tmdb:404", "imdb_id": "tt0000404"}));
+                metas.push(json!({"id": "tmdb:7"}));
+                Json(json!({ "metas": metas }))
+            }
+        }
+    };
+    let tmdb_meta = {
+        let count = count.clone();
+        move |Path((_kind, file)): Path<(String, String)>| {
+            count();
+            async move {
+                let imdb = (file == "tmdb:7.json").then_some("tt0000077");
+                Json(json!({ "meta": { "imdb_id": imdb } }))
+            }
+        }
+    };
+    let empty_page = {
+        let count = count.clone();
+        move |Path((_kind, _id, _extra)): Path<(String, String, String)>| {
+            count();
+            async { Json(json!({ "metas": [] })) }
+        }
+    };
+    let broken = {
+        let count = count.clone();
+        move || {
+            count();
+            async { Json(json!({ "metas": [{"id": "tmdb:no-content", "name": "Error Loading Content"}] })) }
+        }
+    };
+    let sparql = {
+        let count = count.clone();
+        move || {
+            count();
+            async {
+                Json(json!({"results": {"bindings": [
+                    {"imdb": {"value": "tt0000201"}},
+                    {"imdb": {"value": "nm0000175"}},
+                    {"imdb": {"value": "tt0000202"}},
+                    {"imdb": {"value": "tt0000404"}},
+                ]}}))
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/cinemeta/meta/{kind}/{file}", get(meta))
+        .route("/streaming/catalog/{kind}/{file}", get(streaming))
+        .route("/tmdb/catalog/{kind}/{file}", get(tmdb_first))
+        .route("/tmdb/catalog/{kind}/{id}/{extra}", get(empty_page))
+        .route("/tmdb/meta/{kind}/{file}", get(tmdb_meta))
+        .route("/broken/catalog/{kind}/{file}", get(broken))
+        .route("/sparql", get(sparql));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind sources");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("sources") });
+    let base = format!("http://{addr}");
+    let sources = joshflix_relay::catalogs::Sources {
+        cinemeta: format!("{base}/cinemeta"),
+        tmdb: vec![format!("{base}/broken"), format!("{base}/tmdb")],
+        streaming: format!("{base}/streaming"),
+        wikidata: format!("{base}/sparql"),
+    };
+    (sources, calls)
+}
+
+#[tokio::test]
+async fn builds_and_serves_catalogs() {
+    let dir = TestDir::new("catalogs");
+    let (sources, calls) = spawn_fake_catalog_sources().await;
+    let mut cfg = config(&dir, "http://127.0.0.1:9");
+    cfg.catalog_sources = sources;
+    let relay = Relay::start(cfg.clone()).await;
+    let get = |path: &str| relay.http.get(relay.url(path)).send();
+    let ids = |body: serde_json::Value| -> Vec<String> {
+        body["metas"].as_array().expect("metas").iter().map(|m| m["id"].as_str().expect("id").to_owned()).collect()
+    };
+
+    let r = get("/catalog/movie/trending.json").await.expect("before");
+    assert_eq!(api_error(r, StatusCode::SERVICE_UNAVAILABLE).await.code, "catalog_not_ready");
+    assert_eq!(relay.state.catalogs().missing(), joshflix_relay::catalogs::all().len());
+
+    relay.state.catalogs().refresh(true).await;
+    assert_eq!(relay.state.catalogs().missing(), 0);
+
+    // Trending movies: from the TMDB service that works, released and known to Cinemeta only.
+    let r = get("/catalog/movie/trending.json").await.expect("trending");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "max-age=300");
+    let body: serde_json::Value = r.json().await.expect("json");
+    let trending = ids(body.clone());
+    let mut expected: Vec<String> = (0..12).map(|i| format!("tt{:07}", 100 + i)).collect();
+    expected.push("tt0000077".into());
+    assert_eq!(trending, expected);
+    let first = &body["metas"][0];
+    assert_eq!(first["type"], "movie");
+    assert_eq!(first["name"], "Title tt0000100");
+    assert_eq!(first["poster"], "https://img/tt0000100");
+    assert!(first.get("videos").is_none(), "episode lists stay out of rows");
+
+    // Trending shows: the services interleaved, without reality TV or shows that ended long ago.
+    let shows = ids(get("/catalog/series/trending.json").await.expect("shows").json().await.expect("json"));
+    // Netflix's #1 is the reality show, so HBO Max's #1 leads.
+    assert_eq!(&shows[..6], ["tt0002500", "tt0003500", "tt0004500", "tt0005500", "tt0001500", "tt0003501"]);
+    assert_eq!(shows.len(), 24);
+    assert!(!shows.contains(&"tt0000050".to_owned()));
+    // ...but a service's own row keeps it.
+    let netflix = ids(get("/catalog/series/netflix.json").await.expect("netflix").json().await.expect("json"));
+    assert_eq!(netflix[0], "tt0000050");
+
+    // Acclaimed: Wikidata's titles; people, unknown titles and badly rated shows left out.
+    let acclaimed = ids(get("/catalog/series/acclaimed.json").await.expect("acclaimed").json().await.expect("json"));
+    assert_eq!(acclaimed, ["tt0000201"]);
+    let mut acclaimed = ids(get("/catalog/movie/acclaimed.json").await.expect("acclaimed").json().await.expect("json"));
+    acclaimed.sort();
+    assert_eq!(acclaimed, ["tt0000201", "tt0000202"]);
+
+    // Rom-coms: the hand-picked list, pageable.
+    let romcoms = ids(get("/catalog/movie/romcom.json").await.expect("romcom").json().await.expect("json"));
+    assert!(romcoms.len() >= 60, "{} rom-coms", romcoms.len());
+    let page = ids(get("/catalog/movie/romcom/skip=10.json").await.expect("page").json().await.expect("json"));
+    assert_eq!(page, romcoms[10..]);
+    let page = ids(get("/catalog/movie/romcom/genre=Drama&skip=20.json").await.expect("page").json().await.expect("json"));
+    assert_eq!(page, romcoms[20..]);
+
+    for path in ["/catalog/series/romcom.json", "/catalog/tv/trending.json", "/catalog/movie/trending", "/catalog/movie/../updates.json"] {
+        let r = get(path).await.expect("missing");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // Fresh catalogs aren't rebuilt.
+    let before = calls.load(Ordering::SeqCst);
+    relay.state.catalogs().refresh(false).await;
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+
+    // A restart serves the saved catalogs at once, and a forced rebuild
+    // reuses the saved Cinemeta details.
+    let restarted = AppState::new(cfg).expect("state");
+    let r = oneshot(&restarted, "192.168.1.20:5000", Request::get("/catalog/movie/trending.json").body(Body::empty()).expect("request")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let before = calls.load(Ordering::SeqCst);
+    restarted.catalogs().refresh(true).await;
+    let lists_only = calls.load(Ordering::SeqCst) - before;
+    assert!(lists_only < 25, "{lists_only} requests: details were fetched again");
+}

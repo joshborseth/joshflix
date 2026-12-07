@@ -11,6 +11,9 @@
 //! 3. **TV logs.** TVs without adb post their log lines.
 //! 4. **Screen colors.** While a video plays, the TV posts a tiny copy of the
 //!    picture; the relay streams the color it reads as to the house lights.
+//! 5. **Catalogs.** The relay builds the TV's browse rows (trending, critically
+//!    acclaimed, classic rom-coms, popular on each streaming service) from
+//!    keyless sources once a day and serves them in Cinemeta's format.
 //!
 //! Endpoints (all JSON unless noted):
 //!
@@ -27,6 +30,7 @@
 //! | `POST` | [`LOGS_PATH`] | none | plain-text log lines (header `x-joshflix-device`) → 204 |
 //! | `POST` | [`SCREEN_PATH`] | none | [`ScreenReport`] → [`ScreenReportResponse`] |
 //! | `GET` | [`SCREEN_FEED_PATH`] | none | WebSocket of [`ScreenFeedFrame`] JSON text frames |
+//! | `GET` | `/catalog/{movie,series}/{id}.json`, `/catalog/{type}/{id}/skip=<n>.json` | none | → `{"metas": [...]}` in Cinemeta's format ([`catalogs`]) |
 //! | `GET` | `/healthz` | none | → `ok` |
 //!
 //! The web server (`joshflix-web`, on another home computer) adds one endpoint
@@ -57,6 +61,26 @@ pub const MAX_POLL_WAIT_SECS: u64 = 30;
 pub const PAIRING_TTL_SECS: u64 = 600;
 /// Length of the URL-safe pairing code.
 pub const PAIRING_CODE_LEN: usize = 22;
+
+/// IDs of the catalogs the relay serves at `/catalog/{movie,series}/{id}.json`.
+/// Each title's `id` is its IMDb ID, as in Cinemeta.
+pub mod catalogs {
+    /// Movies: what's trending this week (TMDB), released only. Shows: the
+    /// streaming services' most popular running or recent shows, interleaved.
+    pub const TRENDING: &str = "trending";
+    /// Movies: Best Picture winners and nominees and Palme d'Or winners.
+    /// Shows: Emmy and Golden Globe winners and nominees for best series.
+    /// Shuffled daily.
+    pub const ACCLAIMED: &str = "acclaimed";
+    /// Movies only: a hand-picked list of classic romantic comedies. Shuffled daily.
+    pub const ROMCOM: &str = "romcom";
+    /// Popular on each streaming service (US), movies and shows.
+    pub const NETFLIX: &str = "netflix";
+    pub const HBO_MAX: &str = "hbo-max";
+    pub const DISNEY_PLUS: &str = "disney-plus";
+    pub const PRIME_VIDEO: &str = "prime-video";
+    pub const APPLE_TV: &str = "apple-tv";
+}
 
 /// Response to `POST /api/v1/pairings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

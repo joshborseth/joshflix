@@ -63,7 +63,7 @@ impl DiscoverCtl {
 
     fn sort_label(&self) -> &'static str {
         match self.sort {
-            CatalogId::Top => "Popular",
+            CatalogId::Top | CatalogId::Relay(_) => "Popular",
             CatalogId::Year => "New",
             CatalogId::ImdbRating => "Top rated",
         }
@@ -86,7 +86,7 @@ impl DiscoverCtl {
                 "Sort".into(),
                 vec!["Popular".into(), "New".into(), "Top rated".into()],
                 match self.sort {
-                    CatalogId::Top => 0,
+                    CatalogId::Top | CatalogId::Relay(_) => 0,
                     CatalogId::Year => 1,
                     CatalogId::ImdbRating => 2,
                 },

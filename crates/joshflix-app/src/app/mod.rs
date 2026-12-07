@@ -24,7 +24,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
-use joshflix_core::cinemeta::{Cinemeta, MetaPreview};
+use joshflix_core::cinemeta::{CatalogQuery, Cinemeta, MetaPreview};
 use joshflix_core::http::Http;
 use joshflix_core::images::ImageLoader;
 use joshflix_core::pairing::Relay;
@@ -50,6 +50,8 @@ pub use settings::VERSION_NAME;
 pub struct Services {
     pub http: Http,
     pub cinemeta: Cinemeta,
+    /// The relay's catalogs (trending, acclaimed, rom-coms, streaming services).
+    pub lists: Cinemeta,
     pub subtitles: OpenSubtitles,
     pub store: Store,
     pub images: ImageLoader,
@@ -57,6 +59,13 @@ pub struct Services {
     pub updater: Updater,
     /// Shares progress, My List and searches with the web server.
     pub sync: Option<joshflix_core::sync::SyncClient>,
+}
+
+impl Services {
+    /// The client that serves `query`: the relay for its own catalogs, Cinemeta otherwise.
+    pub fn catalogs_for(&self, query: &CatalogQuery) -> Cinemeta {
+        if query.catalog.is_relay() { self.lists.clone() } else { self.cinemeta.clone() }
+    }
 }
 
 /// Remote keys after mapping in `app.slint`.

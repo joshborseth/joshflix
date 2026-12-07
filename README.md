@@ -14,7 +14,8 @@ A native Android TV app for movies and shows, written entirely in Rust. It takes
 - **Titles and artwork:** Cinemeta (Stremio's keyless metadata service).
 - **Sources:** ElfHosted's public Comet with your Real-Debrid key. Cached sources (⚡) start instantly through Comet's redirect. Uncached ones resolve on the TV with live Real-Debrid download progress.
 - **Subtitles:** the file's own tracks plus Stremio's keyless OpenSubtitles service.
-- **Key pairing, updates and screen colors:** a small private relay on your home network (`crates/joshflix-relay`).
+- **Browse rows:** built by the relay once a day from keyless sources: TMDB's trending movies (through a public Stremio catalog service), each streaming service's most popular titles (the public "Streaming Catalogs" service), award winners and nominees from Wikidata, and a hand-picked list of classic rom-coms.
+- **Key pairing, updates, browse rows and screen colors:** a small private relay on your home network (`crates/joshflix-relay`).
 - **Web app:** watch in a browser on a phone or computer, on your tailnet. A Rust server (`crates/joshflix-web`) turns streams into HLS with ffmpeg; the browser app (`web/`) is built with [Foldkit](https://foldkit.dev) on Effect. The TV and the web app share watch progress, My List and recent searches ([deploy/web/README.md](deploy/web/README.md)).
 
 ## Features
@@ -22,7 +23,7 @@ A native Android TV app for movies and shows, written entirely in Rust. It takes
 Screenshots of the first desktop build are in [docs/screenshots](docs/screenshots).
 
 - **Onboarding.** An animated welcome, then the Jedflix-style Real-Debrid step. The TV shows a QR code, your phone opens the relay's page, you paste the key and tap **Send to TV**. You can also type the key with an on-screen keyboard. The key is checked with Real-Debrid before it's saved.
-- **Home, Movies, Shows.** A hero for the focused title (backdrop, logo, rating, description) over rows: Continue Watching, My List, Popular, Top Rated, New this year and genre rows. Rows from the last session show at once while fresh ones load.
+- **Home, Movies, Shows.** A hero for the focused title (backdrop, logo, rating, description) over rows. Home: Continue Watching, My List, Trending Movies, Trending Shows, Critically Acclaimed Movies, Classic Rom-Coms, Award-Winning Shows, popular on Netflix and HBO Max, and New this year. Movies and Shows: Trending, Critically Acclaimed (Movies) or Award-Winning (Shows), Classic Rom-Coms (Movies), Popular on Netflix, HBO Max, Disney+, Prime Video and Apple TV+, New this year, and genre rows. Rows from the last session show at once while fresh ones load.
 - **Navigation.** A left rail that widens with labels when focused: Search, Home, Movies, Shows, Discover, My List, Settings. Back from deep in a screen returns to its top, then to the rail; on Home, Back twice leaves the app.
 - **More options.** Hold OK (or press Menu) on a title or episode: Remove from Continue Watching, Mark as watched or unwatched, Mark watched up to here, and My List. Marking moves a show on to its next episode, and unmarking undoes exactly what marking did.
 - **Search.** Our own on-screen keyboard with live movie and show results. A physical keyboard works too. Before you type, it shows popular titles and your recent searches (cleared in Settings → About).
