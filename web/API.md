@@ -115,7 +115,7 @@ Every other `/api/*` route answers 409 `{ error, setup_required: true }` until a
 
 | Method | Path | Response |
 | --- | --- | --- |
-| GET | `/api/home` | `{ continue_watching: ContinueCard[], my_list: LibraryItem[], rows: Row[] }`. `?kind=movie` or `?kind=series` gives the Movies or Shows page: only that kind, with more genre rows. |
+| GET | `/api/home` | `{ continue_watching: ContinueCard[], my_list: LibraryItem[], rows: Row[] }`. `?kind=movie` or `?kind=series` gives the Movies or Shows page: only that kind, with more genre rows. The first rows (trending, acclaimed, rom-coms, popular on each streaming service) come from the relay (`JOSHFLIX_RELAY_URL`); their `catalog` is the relay's catalog ID (`trending`, `acclaimed`, `romcom`, `netflix`…) and isn't accepted by `/api/catalog`. |
 | GET | `/api/catalog?kind=movie\|series&catalog=top\|year\|imdbRating&genre=X&skip=N` | `{ items: MetaPreview[] }` (100 per page; `year` needs `genre` = a year) |
 | GET | `/api/genres` | `{ genres: string[] }` |
 | GET | `/api/search?q=…` | `{ movies: MetaPreview[], series: MetaPreview[] }` |

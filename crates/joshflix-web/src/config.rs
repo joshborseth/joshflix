@@ -25,6 +25,9 @@ pub struct Config {
     pub encode_threads: u32,
     pub comet_url: Option<String>,
     pub rd_api_base: Option<String>,
+    /// The Joshflix relay, which builds the browse rows (trending, acclaimed,
+    /// rom-coms, streaming services). Without it those rows are left out.
+    pub relay_url: Option<String>,
 }
 
 impl Config {
@@ -41,6 +44,7 @@ impl Config {
             encode_threads: 16,
             comet_url: None,
             rd_api_base: None,
+            relay_url: None,
         }
     }
 
@@ -81,6 +85,12 @@ impl Config {
         }
         config.comet_url = var("JOSHFLIX_COMET_URL");
         config.rd_api_base = var("JOSHFLIX_RD_API_BASE");
+        config.relay_url = var("JOSHFLIX_RELAY_URL").map(|url| url.trim_end_matches('/').to_owned());
+        if let Some(url) = &config.relay_url
+            && !(url.starts_with("http://") || url.starts_with("https://"))
+        {
+            return Err("JOSHFLIX_RELAY_URL must start with http:// or https://".into());
+        }
         Ok(config)
     }
 }

@@ -57,6 +57,8 @@ pub struct Inner {
     pub http: Http,
     pub store: Store,
     pub cinemeta: Cinemeta,
+    /// The relay's browse rows, when `JOSHFLIX_RELAY_URL` is set.
+    pub lists: Option<Cinemeta>,
     pub sessions: play::Sessions,
     metas: MetaCache,
     sources: SourcesCache,
@@ -68,6 +70,10 @@ impl AppState {
         std::fs::create_dir_all(&config.data_dir).map_err(|e| format!("cannot create {}: {e}", config.data_dir.display()))?;
         let store = Store::open(&config.data_dir.join("joshflix.redb")).map_err(|e| format!("cannot open the database: {e}"))?;
         let cinemeta = Cinemeta::new(http.clone()).with_cache_dir(config.data_dir.join("cache/catalogs"));
+        let lists = config
+            .relay_url
+            .as_ref()
+            .map(|url| Cinemeta::relay(http.clone(), url.clone()).with_cache_dir(config.data_dir.join("cache/relay-catalogs")));
         let sessions = play::Sessions::new(config.data_dir.join("hls"));
         Ok(Self {
             inner: Arc::new(Inner {
@@ -75,6 +81,7 @@ impl AppState {
                 http,
                 store,
                 cinemeta,
+                lists,
                 sessions,
                 metas: Mutex::default(),
                 sources: Mutex::default(),

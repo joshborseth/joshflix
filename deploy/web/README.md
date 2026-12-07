@@ -32,7 +32,7 @@ deploy/web/deploy.sh <ssh-host>
 
 `JOSHFLIX_WEB_HOST=<ssh-host>` in the environment or in `.local/relay.env` saves typing the host.
 
-The script builds `web/dist`, copies the source to `~/code/joshflix` on the host, builds `joshflix-web` in release mode there, installs it to `~/.local/bin`, installs the user unit, and restarts it. On the first run it creates `~/.config/joshflix-web/env` with a random `JOSHFLIX_SYNC_TOKEN`.
+The script builds `web/dist`, copies the source to `~/code/joshflix` on the host, builds `joshflix-web` in release mode there, installs it to `~/.local/bin`, installs the user unit, and restarts it. On the first run it creates `~/.config/joshflix-web/env` with a random `JOSHFLIX_SYNC_TOKEN`. Every run writes the relay's URL there as `JOSHFLIX_RELAY_URL`.
 
 One-time setup on the host:
 
@@ -69,6 +69,7 @@ JOSHFLIX_SYNC_TOKEN=<the token from ~/.config/joshflix-web/env on the host>
 | `JOSHFLIX_WEB_ALLOWED_LOGINS` | unset (whole tailnet) | Comma-separated Tailscale logins allowed in, from the header `tailscale serve` adds. |
 | `JOSHFLIX_ENCODE_THREADS` | `16` | Threads one re-encode may use. |
 | `JOSHFLIX_FFMPEG`, `JOSHFLIX_FFPROBE` | `ffmpeg`, `ffprobe` | Paths to the tools (Debian's ffmpeg 7.1 has the `zscale` and `tonemap` filters this needs). |
+| `JOSHFLIX_RELAY_URL` | unset | The Joshflix relay ([../README.md](../README.md)), which builds the browse rows the TV shows too: trending, critically acclaimed, classic rom-coms and each streaming service's most popular. `deploy.sh` sets it from `JOSHFLIX_SERVER_URL` in `.local/relay.env`. Without it, Home shows only New and the genre rows. |
 | `JOSHFLIX_COMET_URL`, `JOSHFLIX_RD_API_BASE` | ElfHosted, Real-Debrid | For testing against mocks. |
 
 ## Logs

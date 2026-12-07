@@ -228,30 +228,46 @@ struct HomeQuery {
     kind: Option<String>,
 }
 
-/// The rows a page shows, in order: (title, kind, catalog, genre).
+/// The rows a page shows, in order: (title, kind, catalog, genre). The same
+/// as the TV's: the relay builds the first ones (trending, acclaimed, rom-coms,
+/// each streaming service's most popular); Cinemeta serves New and the genres.
 fn home_rows(kind: Option<MediaKind>, year: &str) -> Vec<(String, MediaKind, CatalogId, Option<String>)> {
-    use CatalogId::{ImdbRating, Top, Year};
+    use CatalogId::{Relay, Top, Year};
     use MediaKind::{Movie, Series};
+    use joshflix_protocol::catalogs as lists;
     let row = |title: &str, kind, catalog, genre: Option<&str>| (title.to_owned(), kind, catalog, genre.map(str::to_owned));
+    let services = [
+        (lists::NETFLIX, "Netflix"),
+        (lists::HBO_MAX, "HBO Max"),
+        (lists::DISNEY_PLUS, "Disney+"),
+        (lists::PRIME_VIDEO, "Prime Video"),
+        (lists::APPLE_TV, "Apple TV+"),
+    ];
     match kind {
         None => vec![
-            row("Popular Movies", Movie, Top, None),
-            row("Popular Shows", Series, Top, None),
-            row("New Movies", Movie, Year, Some(year)),
-            row("New Shows", Series, Year, Some(year)),
-            row("Top Rated Movies", Movie, ImdbRating, None),
-            row("Top Rated Shows", Series, ImdbRating, None),
-            row("Action", Movie, Top, Some("Action")),
-            row("Comedy", Movie, Top, Some("Comedy")),
-            row("Sci-Fi", Movie, Top, Some("Sci-Fi")),
-            row("Animation", Series, Top, Some("Animation")),
+            row("Trending Movies", Movie, Relay(lists::TRENDING), None),
+            row("Trending Shows", Series, Relay(lists::TRENDING), None),
+            row("Critically Acclaimed Movies", Movie, Relay(lists::ACCLAIMED), None),
+            row("Classic Rom-Coms", Movie, Relay(lists::ROMCOM), None),
+            row("Award-Winning Shows", Series, Relay(lists::ACCLAIMED), None),
+            row("Popular Shows on Netflix", Series, Relay(lists::NETFLIX), None),
+            row("Popular Shows on HBO Max", Series, Relay(lists::HBO_MAX), None),
+            row("Popular Movies on Netflix", Movie, Relay(lists::NETFLIX), None),
+            row(&format!("New in {year}: Movies"), Movie, Year, Some(year)),
         ],
         Some(kind) => {
-            let mut rows = vec![
-                row("Popular", kind, Top, None),
-                row("New", kind, Year, Some(year)),
-                row("Top Rated", kind, ImdbRating, None),
-            ];
+            let movies = kind == Movie;
+            let mut rows = vec![row(if movies { "Trending Movies" } else { "Trending Shows" }, kind, Relay(lists::TRENDING), None)];
+            if movies {
+                rows.push(row("Critically Acclaimed", kind, Relay(lists::ACCLAIMED), None));
+                rows.push(row("Classic Rom-Coms", kind, Relay(lists::ROMCOM), None));
+            } else {
+                rows.push(row("Award-Winning Shows", kind, Relay(lists::ACCLAIMED), None));
+            }
+            for (list, service) in services {
+                rows.push(row(&format!("Popular on {service}"), kind, Relay(list), None));
+            }
+            rows.push(row(&format!("New in {year}"), kind, Year, Some(year)));
             for genre in ["Action", "Comedy", "Drama", "Sci-Fi", "Thriller", "Animation", "Crime", "Documentary", "Family", "Horror", "Romance"] {
                 rows.push(row(genre, kind, Top, Some(genre)));
             }
@@ -272,7 +288,13 @@ async fn home(State(state): State<AppState>, Query(query): Query<HomeQuery>) -> 
     let year = views::today()[..4].to_owned();
     let mut tasks = tokio::task::JoinSet::new();
     for (index, (title, kind, catalog, genre)) in home_rows(kind, &year).into_iter().enumerate() {
-        let cinemeta = state.inner.cinemeta.clone();
+        let cinemeta = if catalog.is_relay() {
+            // Without a relay, its rows are left out.
+            let Some(lists) = state.inner.lists.clone() else { continue };
+            lists
+        } else {
+            state.inner.cinemeta.clone()
+        };
         tasks.spawn(async move {
             let mut query = CatalogQuery::new(kind, catalog);
             if let Some(genre) = &genre {
@@ -535,4 +557,22 @@ async fn sources(State(state): State<AppState>, Query(params): Query<SourcesPara
     let visible: Vec<SourceView> = ranked.visible.iter().map(|s| SourceView::new(s, &caps, last.as_ref(), None)).collect();
     let hidden: Vec<SourceView> = ranked.hidden.iter().map(|(s, why)| SourceView::new(s, &caps, last.as_ref(), Some(*why))).collect();
     Ok(fresh(serde_json::json!({ "sources": visible, "hidden": hidden, "notices": notices })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_lead_with_the_relay_rows_and_titles_are_unique() {
+        for kind in [None, Some(MediaKind::Movie), Some(MediaKind::Series)] {
+            let rows = home_rows(kind, "2026");
+            assert!(rows[0].2.is_relay(), "{kind:?} starts with {}", rows[0].0);
+            let titles: std::collections::HashSet<_> = rows.iter().map(|r| &r.0).collect();
+            assert_eq!(titles.len(), rows.len(), "{kind:?} repeats a title");
+            assert!(rows.iter().all(|r| kind.is_none_or(|k| k == r.1)));
+        }
+        let shows = home_rows(Some(MediaKind::Series), "2026");
+        assert!(!shows.iter().any(|r| r.2 == CatalogId::Relay(joshflix_protocol::catalogs::ROMCOM)));
+    }
 }
