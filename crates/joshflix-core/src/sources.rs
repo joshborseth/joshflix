@@ -72,6 +72,21 @@ impl RankedSources {
         ranked
     }
 
+    /// Move the visible sources `reason_for` names behind "Show hidden
+    /// sources", ahead of the ones the filters hid.
+    pub fn hide(&mut self, reason_for: impl Fn(&Source) -> Option<Hidden>) {
+        let mut moved = Vec::new();
+        self.visible.retain(|source| match reason_for(source) {
+            Some(reason) => {
+                moved.push((source.clone(), reason));
+                false
+            }
+            None => true,
+        });
+        moved.append(&mut self.hidden);
+        self.hidden = moved;
+    }
+
     /// All sources (visible first), for "Show all sources".
     pub fn all(&self) -> Vec<Source> {
         self.visible
@@ -109,6 +124,32 @@ pub fn pick_for_binge<'a>(
         .find(same_binge)
         .or_else(|| ranked.visible.iter().find(same_release))
         .or_else(|| ranked.visible.first())
+}
+
+/// Key for one torrent of one movie or episode, for remembering copies that
+/// failed. Packs hold many episodes, and one blocked episode says nothing
+/// about the rest.
+pub fn problem_key(video_id: &str, info_hash: &str) -> String {
+    format!("{video_id}|{info_hash}")
+}
+
+/// Instant sources to try, best first, after `failed` couldn't be served:
+/// the same resolution first, then lower ones, then higher ones. Uncached
+/// sources are left out, since trying one starts a Real-Debrid download.
+pub fn alternatives<'a>(ranked: &'a RankedSources, failed: &Source) -> Vec<&'a Source> {
+    let wanted = failed.release.resolution;
+    let mut found: Vec<&Source> = ranked
+        .visible
+        .iter()
+        .filter(|s| s.cached && s.info_hash != failed.info_hash)
+        .collect();
+    // Stable: the ranking decides within each tier.
+    found.sort_by_key(|s| match (s.release.resolution, wanted) {
+        (a, b) if a == b => 0,
+        (Some(a), Some(b)) if a < b => 1,
+        _ => 2,
+    });
+    found
 }
 
 #[cfg(test)]
@@ -154,5 +195,28 @@ mod tests {
         previous.binge_group = None;
         assert_eq!(pick_for_binge(&ranked, Some(&previous)).unwrap().info_hash, hd.info_hash);
         assert_eq!(pick_for_binge(&ranked, None).unwrap().info_hash, uhd.info_hash);
+    }
+
+    #[test]
+    fn alternatives_keep_the_resolution_then_step_down() {
+        let uhd = source('a', "Torrentio\n4k", "Film.2008.2160p.WEB-DL-NTb\n👤 50 💾 9 GB ⚙️ T", true);
+        let hd = source('b', "Torrentio\n1080p", "Film.2008.1080p.BluRay.x264-[YTS.MX]\n👤 900 💾 2 GB ⚙️ X", true);
+        let hd2 = source('c', "Torrentio\n1080p", "Film.2008.1080p.WEB-DL.x264-FLUX\n👤 90 💾 3 GB ⚙️ X", true);
+        let sd = source('d', "Torrentio\n720p", "Film.2008.720p.BluRay.x264-GRP\n👤 90 💾 1 GB ⚙️ X", true);
+        let uncached = source('e', "Torrentio\n1080p", "Film.2008.1080p.WEB-DL.x264-NEW\n👤 9000 💾 3 GB ⚙️ X", false);
+        let mut ranked = RankedSources::rank(
+            vec![uhd, hd.clone(), hd2, sd, uncached],
+            &StreamFilters::default(),
+            &DisplayCaps::EVERYTHING,
+        );
+        let order: Vec<_> = alternatives(&ranked, &hd).iter().map(|s| s.info_hash.chars().next().unwrap()).collect();
+        assert_eq!(order, ['c', 'd', 'a']);
+
+        // A blocked copy moves behind "Show hidden sources", first in line there.
+        let hidden_before = ranked.hidden.len();
+        ranked.hide(|s| (s.info_hash == hd.info_hash).then_some(Hidden::Blocked));
+        assert!(ranked.visible.iter().all(|s| s.info_hash != hd.info_hash));
+        assert_eq!(ranked.hidden.len(), hidden_before + 1);
+        assert_eq!(ranked.hidden[0], (hd, Hidden::Blocked));
     }
 }

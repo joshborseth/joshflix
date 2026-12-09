@@ -120,6 +120,8 @@ fn hidden_text(hidden: Hidden) -> &'static str {
         Hidden::HdrUnsupported => "Dolby Vision only: colors would look wrong",
         Hidden::AboveMaxResolution => "Above your resolution limit",
         Hidden::TooLarge => "Larger than your size limit",
+        Hidden::Blocked => "Blocked by Real-Debrid",
+        Hidden::Failed => "Didn't play a moment ago",
     }
 }
 

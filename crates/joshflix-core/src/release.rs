@@ -368,6 +368,10 @@ pub enum Hidden {
     HdrUnsupported,
     AboveMaxResolution,
     TooLarge,
+    /// Real-Debrid refused this copy (a takedown): it won't play anywhere.
+    Blocked,
+    /// This copy failed to start a moment ago (a dead torrent, no video file).
+    Failed,
 }
 
 /// Decide whether a source passes the filters.

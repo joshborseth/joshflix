@@ -84,7 +84,8 @@ impl Comet {
 
     /// Follow a Comet playback URL to the direct Real-Debrid stream without
     /// downloading it. Comet answers errors with a short status video instead
-    /// of a redirect; that becomes an error here.
+    /// of the stream, either served itself or as a redirect to ElfHosted's
+    /// "slate" host; both become [`CoreError::CometRefused`] here.
     pub async fn resolve_playback(&self, playback_url: &str) -> Result<String> {
         let response = self
             .http
@@ -104,14 +105,26 @@ impl Comet {
                 .url()
                 .join(location)
                 .map_err(|e| CoreError::decode(SERVICE, e))?;
+            if is_status_video(&resolved) {
+                return Err(CoreError::CometRefused(
+                    "Comet couldn't get a playable link for this file.".to_owned(),
+                ));
+            }
             return Ok(resolved.to_string());
         }
-        Err(CoreError::Invalid(if status.is_success() {
+        Err(CoreError::CometRefused(if status.is_success() {
             "Comet couldn't get this file from Real-Debrid.".to_owned()
         } else {
             format!("Comet returned an error ({status}).")
         }))
     }
+}
+
+/// ElfHosted's message videos ("Couldn't start this stream", "Too many
+/// requests", …) live on `slate.elfhosted.com`. The message's reason isn't in
+/// the URL, so Real-Debrid has to be asked to learn it.
+fn is_status_video(url: &url::Url) -> bool {
+    url.host_str().is_some_and(|host| host.starts_with("slate."))
 }
 
 /// The config path segment Comet URLs carry for `rd_api_key`. It embeds the
@@ -326,6 +339,10 @@ mod tests {
         (StatusCode::FOUND, [(header::LOCATION, "https://download.real-debrid.com/d/ABC/Dune.mkv")])
     }
 
+    async fn fake_slate_redirect() -> impl IntoResponse {
+        (StatusCode::FOUND, [(header::LOCATION, "https://slate.elfhosted.com/comet/unavailable.mp4")])
+    }
+
     async fn fake_status_video() -> impl IntoResponse {
         ([(header::CONTENT_TYPE, "video/mp4")], vec![0u8; 16])
     }
@@ -335,7 +352,8 @@ mod tests {
         let app = Router::new()
             .route("/{cfg}/stream/movie/{id}", get(fake_streams))
             .route("/ok/playback/{hash}", get(fake_redirect))
-            .route("/bad/playback/{hash}", get(fake_status_video));
+            .route("/bad/playback/{hash}", get(fake_status_video))
+            .route("/slate/playback/{hash}", get(fake_slate_redirect));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -348,7 +366,9 @@ mod tests {
 
         let direct = comet.resolve_playback(&format!("{base}/ok/playback/abc")).await.unwrap();
         assert_eq!(direct, "https://download.real-debrid.com/d/ABC/Dune.mkv");
-        assert!(comet.resolve_playback(&format!("{base}/bad/playback/abc")).await.is_err());
+        assert!(matches!(comet.resolve_playback(&format!("{base}/bad/playback/abc")).await, Err(CoreError::CometRefused(_))));
+        // ElfHosted redirects to its message video: never play that as the film.
+        assert!(matches!(comet.resolve_playback(&format!("{base}/slate/playback/abc")).await, Err(CoreError::CometRefused(_))));
         let _ = MediaKind::Movie;
     }
 }

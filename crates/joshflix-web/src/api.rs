@@ -7,8 +7,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use joshflix_core::cinemeta::{CatalogId, CatalogQuery, GENRES, MetaPreview};
-use joshflix_core::release::StreamFilters;
-use joshflix_core::sources::RankedSources;
+use joshflix_core::release::{Hidden, StreamFilters};
+use joshflix_core::sources::{RankedSources, problem_key};
 use joshflix_core::store::{LibraryItem, Progress, Settings, Store};
 use joshflix_core::{MediaKind, VideoRef};
 use serde::{Deserialize, Serialize};
@@ -551,10 +551,13 @@ struct SourcesParams {
 }
 
 /// Rank for the web: cached first, then what plays without re-encoding,
-/// then the usual quality ranking.
-pub fn rank_for_web(sources: Vec<joshflix_core::sources::Source>, caps: &Caps) -> RankedSources {
+/// then the usual quality ranking. Copies Real-Debrid blocked are hidden.
+pub fn rank_for_web(state: &AppState, video: &VideoRef, sources: Vec<joshflix_core::sources::Source>, caps: &Caps) -> RankedSources {
     let mut ranked = RankedSources::rank(sources, &StreamFilters::default(), &caps.display());
     ranked.visible.sort_by_key(|s| (!s.cached, views::predict_playback(s, caps) != views::WebPlayback::Copy));
+    let blocked = state.store().blocked_sources().unwrap_or_default();
+    let id = video.video_id();
+    ranked.hide(|s| blocked.contains(&problem_key(&id, &s.info_hash)).then_some(Hidden::Blocked));
     ranked
 }
 
@@ -572,7 +575,7 @@ async fn sources(State(state): State<AppState>, Query(params): Query<SourcesPara
     };
     let (sources, notices) = state.sources(&video).await?;
     let last = state.store().progress(&video)?.and_then(|p| p.last_source).map(|l| l.stream);
-    let ranked = rank_for_web(sources.to_vec(), &caps);
+    let ranked = rank_for_web(&state, &video, sources.to_vec(), &caps);
     let visible: Vec<SourceView> = ranked.visible.iter().map(|s| SourceView::new(s, &caps, last.as_ref(), None)).collect();
     let hidden: Vec<SourceView> = ranked.hidden.iter().map(|(s, why)| SourceView::new(s, &caps, last.as_ref(), Some(*why))).collect();
     Ok(fresh(serde_json::json!({ "sources": visible, "hidden": hidden, "notices": notices })))

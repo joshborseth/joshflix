@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use joshflix_core::comet::{Comet, CometResult};
 use joshflix_core::realdebrid::{RdErrorKind, RealDebrid, ResolveProgress, TORRENTS_URL};
 use joshflix_core::release::Hidden;
-use joshflix_core::sources::{RankedSources, Source};
+use joshflix_core::sources::{RankedSources, Source, alternatives, problem_key};
 use joshflix_core::{CoreError, VideoRef};
 use slint::{Global, ModelRc, VecModel};
 use tokio::sync::watch;
@@ -23,6 +23,15 @@ const STREAMS_FRESH: Duration = Duration::from_secs(10 * 60);
 const RESOLVED_FRESH: Duration = Duration::from_secs(30 * 60);
 /// Results kept for videos fetched ahead.
 const STREAMS_KEPT: usize = 24;
+/// Copies tried for one Play before giving up (the chosen one included).
+const MAX_TRIES: u32 = 4;
+/// Instant sources checked in the background when the picker opens.
+const CHECK_AHEAD: usize = 3;
+/// Background checks for one picker, counting the ones that replace a
+/// copy found blocked.
+const CHECKS_PER_PICKER: usize = 6;
+/// How long a background check may ask Real-Debrid why Comet refused a copy.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Default)]
 pub struct SourcesCtl {
@@ -46,6 +55,12 @@ pub struct SourcesCtl {
     /// Direct stream links resolved ahead (Resume, next episode), by [`resolved_key`].
     resolved: HashMap<String, (Instant, String)>,
     resolving_ahead: HashSet<String>,
+    /// Copies that failed, by [`problem_key`]: Real-Debrid's blocks (saved,
+    /// and loaded on first use) and this session's other failures.
+    problems: HashMap<String, Hidden>,
+    problems_loaded: bool,
+    /// Background checks the open picker may still start.
+    checks_left: usize,
     /// When the current Play started, for the TV log's start timings.
     pub play_started: Option<Instant>,
 }
@@ -64,6 +79,8 @@ pub struct ResolveCtl {
     /// Real-Debrid's download progress (0..1), or < 0 when unknown.
     pub progress: f32,
     pub hint: String,
+    /// 1 for the copy chosen, then one more for each copy tried after it.
+    attempt: u32,
 }
 
 /// One stream of one video.
@@ -88,7 +105,12 @@ impl Controller {
     }
 
     fn real_debrid(&self) -> Option<RealDebrid> {
-        self.rd_key().map(|key| RealDebrid::new(self.svc.http.clone(), key))
+        let key = self.rd_key()?;
+        // Development can point at a mock Real-Debrid.
+        if let Ok(base) = std::env::var("JOSHFLIX_RD_API_BASE") {
+            return Some(RealDebrid::with_base(self.svc.http.clone(), base, key));
+        }
+        Some(RealDebrid::new(self.svc.http.clone(), key))
     }
 
     /// Entry point for every Play: skip the picker when a source is preferred.
@@ -99,10 +121,122 @@ impl Controller {
             return;
         }
         if let Some(source) = request.preferred.clone() {
+            if let Some(reason) = self.known_problem(&request.video, &source) {
+                // This copy failed before (Real-Debrid blocked it): go
+                // straight to another instead of waiting for it to fail again.
+                if let Some(other) = self.alternative(&request.video, &source) {
+                    tracing::info!("last source is known bad ({reason:?}); trying {}", other.release.release_name);
+                    let mut request = request;
+                    request.preferred = Some(other.clone());
+                    self.resolve_try(other, request, true, 2, switch_note(reason == Hidden::Blocked));
+                    return;
+                }
+                if request.fallback_to_picker {
+                    let mut request = request;
+                    request.preferred = None;
+                    self.show_picker(request);
+                    return;
+                }
+            }
             self.resolve(source, request, true);
             return;
         }
         self.show_picker(request);
+    }
+
+    // ---- copies that failed ----
+
+    fn load_problems(&mut self) {
+        if self.sources.problems_loaded {
+            return;
+        }
+        self.sources.problems_loaded = true;
+        match self.svc.store.blocked_sources() {
+            Ok(keys) => {
+                for key in keys {
+                    self.sources.problems.entry(key).or_insert(Hidden::Blocked);
+                }
+            }
+            Err(e) => tracing::warn!("blocked sources: {e}"),
+        }
+    }
+
+    fn known_problem(&mut self, video: &VideoRef, source: &Source) -> Option<Hidden> {
+        self.load_problems();
+        self.sources.problems.get(&problem_key(&video.video_id(), &source.info_hash)).copied()
+    }
+
+    /// Rank `sources` for `video` with the user's filters, and move the
+    /// copies that failed behind "Show hidden sources".
+    pub(super) fn rank_sources(&mut self, video: &VideoRef, sources: Vec<Source>) -> RankedSources {
+        self.load_problems();
+        let mut ranked = RankedSources::rank(sources, &self.settings.filters, &self.caps);
+        let id = video.video_id();
+        let problems = &self.sources.problems;
+        ranked.hide(|s| problems.get(&problem_key(&id, &s.info_hash)).copied());
+        ranked
+    }
+
+    /// `source` couldn't be served: remember it (Real-Debrid's blocks for
+    /// good), and take it out of the open picker.
+    fn note_problem(&mut self, video: &VideoRef, source: &Source, error: &CoreError) {
+        if !error.is_source_problem() {
+            return;
+        }
+        let reason = if error.is_blocked() { Hidden::Blocked } else { Hidden::Failed };
+        let key = problem_key(&video.video_id(), &source.info_hash);
+        tracing::info!("source for {} failed ({reason:?}): {}", video.video_id(), source.release.release_name);
+        self.load_problems();
+        self.sources.problems.insert(key.clone(), reason);
+        self.sources.resolved.remove(&resolved_key(video, source));
+        if reason == Hidden::Blocked {
+            self.store_write(move |store| store.add_blocked_source(&key), |_, result| {
+                if let Err(e) = result {
+                    tracing::warn!("saving a blocked source: {e}");
+                }
+            });
+        }
+        if self.picker_shows(video)
+            && let Some(ranked) = self.sources.ranked.as_mut()
+        {
+            ranked.hide(|s| (s.info_hash == source.info_hash).then_some(reason));
+            self.repush_sources();
+        }
+    }
+
+    /// The next copy to try after `failed`, if one is left.
+    fn alternative(&mut self, video: &VideoRef, failed: &Source) -> Option<Source> {
+        let id = video.video_id();
+        let sources = match self.fresh_streams(&id) {
+            Some(found) => found.sources,
+            None if self.picker_shows(video) => self.sources.ranked.as_ref()?.all(),
+            None => return None,
+        };
+        let ranked = self.rank_sources(video, sources);
+        alternatives(&ranked, failed).first().map(|s| (*s).clone())
+    }
+
+    fn picker_shows(&self, video: &VideoRef) -> bool {
+        self.sources.open && self.sources.request.as_ref().is_some_and(|r| r.video == *video)
+    }
+
+    /// Check the picker's first instant sources in the background: the
+    /// ones that work start at once, the blocked ones leave the list.
+    fn check_ahead(&mut self) {
+        let Some(video) = self.sources.request.as_ref().filter(|_| self.sources.open).map(|r| r.video.clone()) else { return };
+        let Some(ranked) = self.sources.ranked.as_ref() else { return };
+        let picks: Vec<Source> = ranked.visible.iter().filter(|s| s.cached).take(CHECK_AHEAD).cloned().collect();
+        for source in picks {
+            let key = resolved_key(&video, &source);
+            if self.sources.resolved.contains_key(&key) || self.sources.resolving_ahead.contains(&key) {
+                continue;
+            }
+            if self.sources.checks_left == 0 {
+                return;
+            }
+            self.sources.checks_left -= 1;
+            self.resolve_ahead(&video, &source);
+        }
     }
 
     // ---- work done ahead ----
@@ -166,19 +300,53 @@ impl Controller {
             return;
         }
         let Some(comet) = self.comet() else { return };
+        let rd = self.real_debrid();
         self.sources.resolving_ahead.insert(key.clone());
         let started = Instant::now();
-        self.spawn(async move { comet.resolve_playback(&playback_url).await }, move |c, result| {
+        let (ask_video, ask_source) = (video.clone(), source.clone());
+        let (video, source) = (video.clone(), source.clone());
+        let task = async move {
+            match comet.resolve_playback(&playback_url).await {
+                // Comet's message video doesn't say why. Real-Debrid does: a
+                // takedown, a busy account, a passing error.
+                Err(CoreError::CometRefused(why)) => {
+                    let Some(rd) = rd else { return Err(CoreError::CometRefused(why)) };
+                    // Held until the resolve ends: a dropped sender reads as Cancel.
+                    let (_cancel, cancel_rx) = watch::channel(false);
+                    let resolve = rd.resolve(&ask_source, &ask_video, &|_| {}, cancel_rx);
+                    match tokio::time::timeout(CHECK_TIMEOUT, resolve).await {
+                        Ok(result) => result.map(|r| r.url),
+                        Err(_) => Err(CoreError::CometRefused(why)),
+                    }
+                }
+                other => other,
+            }
+        };
+        self.spawn(task, move |c, result| {
             c.sources.resolving_ahead.remove(&key);
             match result {
                 Ok(url) => {
                     tracing::info!("stream link ready ahead in {:.1} s", started.elapsed().as_secs_f64());
                     c.sources.resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_FRESH);
                     c.sources.resolved.insert(key, (Instant::now(), url));
+                    if c.picker_shows(&video) {
+                        c.repush_sources();
+                    }
                 }
-                Err(e) => tracing::info!("stream link ahead: {e}"),
+                Err(e) => {
+                    tracing::info!("stream link ahead: {e}");
+                    if e.is_source_problem() {
+                        c.note_problem(&video, &source, &e);
+                        // Check the copy that moved up in its place.
+                        c.check_ahead();
+                    }
+                }
             }
         });
+    }
+
+    fn link_ready(&self, video: &VideoRef, source: &Source) -> bool {
+        self.sources.resolved.get(&resolved_key(video, source)).is_some_and(|(at, _)| at.elapsed() < RESOLVED_FRESH)
     }
 
     /// A link resolved ahead for this stream, used once.
@@ -209,6 +377,7 @@ impl Controller {
         self.sources.notices.clear();
         self.sources.key_problem = false;
         self.sources.can_retry = false;
+        self.sources.checks_left = CHECKS_PER_PICKER;
         let video = request.video.clone();
         let id = video.video_id();
         self.sources.request = Some(request);
@@ -235,8 +404,10 @@ impl Controller {
                 });
                 self.sources.can_retry = result.sources.is_empty() && !self.sources.key_problem;
                 self.sources.notices = result.notices;
-                self.sources.ranked = Some(RankedSources::rank(result.sources, &self.settings.filters, &self.caps));
+                let Some(video) = self.sources.request.as_ref().map(|r| r.video.clone()) else { return };
+                self.sources.ranked = Some(self.rank_sources(&video, result.sources));
                 self.push_sources();
+                self.check_ahead();
             }
             Err(e) => {
                 self.sources.can_retry = true;
@@ -253,13 +424,20 @@ impl Controller {
         if self.sources.show_all {
             shown.extend(ranked.hidden.iter().cloned().map(|(s, h)| (s, Some(h))));
         }
+        let video = self.sources.request.as_ref().map(|r| r.video.clone());
         let items: Vec<SourceItem> = shown
             .iter()
             .map(|(s, hidden)| SourceItem {
                 quality: shared(format::quality_label(s)),
                 title: shared(&s.release.release_name),
                 badges: ModelRc::new(VecModel::from(
-                    s.release.badges().into_iter().take(6).map(slint::SharedString::from).collect::<Vec<_>>(),
+                    // "Ready": checked in the background, starts at once.
+                    (video.as_ref().is_some_and(|v| self.link_ready(v, s)).then(|| "Ready".to_owned()))
+                        .into_iter()
+                        .chain(s.release.badges())
+                        .take(6)
+                        .map(slint::SharedString::from)
+                        .collect::<Vec<_>>(),
                 )),
                 info: shared(format::source_info(s)),
                 cached: s.cached,
@@ -298,6 +476,17 @@ impl Controller {
         self.sources.shown = shown;
         self.sources.index = self.sources.index.min(self.source_slots().saturating_sub(1));
         state.set_focused_index(self.sources.index as i32);
+    }
+
+    /// Refresh the list after a background change, keeping focus on the
+    /// same source when it's still there.
+    fn repush_sources(&mut self) {
+        let focused = self.sources.shown.get(self.sources.index).map(|(s, _)| s.info_hash.clone());
+        self.push_sources();
+        if let Some(index) = focused.and_then(|hash| self.sources.shown.iter().position(|(s, _)| s.info_hash == hash)) {
+            self.sources.index = index;
+            SourcesState::get(&self.ui).set_focused_index(index as i32);
+        }
     }
 
     fn source_slots(&self) -> usize {
@@ -355,6 +544,12 @@ impl Controller {
     // ---- resolving ----
 
     pub(super) fn resolve(&mut self, source: Source, request: PlayRequest, direct: bool) {
+        self.resolve_try(source, request, direct, 1, String::new());
+    }
+
+    /// Resolve `source`, the `attempt`th copy tried for this Play; `note`
+    /// says why an earlier one was given up.
+    fn resolve_try(&mut self, source: Source, request: PlayRequest, direct: bool, attempt: u32, note: String) {
         self.sources.generation += 1;
         let generation = self.sources.generation;
         self.sources.play_started.get_or_insert_with(Instant::now);
@@ -370,7 +565,8 @@ impl Controller {
             generation,
             status: if source.cached { "Getting the stream from Real-Debrid…".into() } else { "Sending to Real-Debrid…".into() },
             progress: -1.0,
-            hint: String::new(),
+            hint: note,
+            attempt,
         });
         self.push_start();
 
@@ -418,6 +614,23 @@ impl Controller {
             Err(CoreError::Cancelled) => {}
             Err(error) => {
                 tracing::warn!("resolving the stream failed: {error}");
+                let (request, source, direct, attempt) =
+                    (resolving.request.clone(), resolving.source.clone(), resolving.direct, resolving.attempt);
+                if error.is_source_problem() {
+                    self.note_problem(&request.video, &source, &error);
+                    if attempt < MAX_TRIES
+                        && let Some(other) = self.alternative(&request.video, &source)
+                    {
+                        tracing::info!("trying another source: {}", other.release.release_name);
+                        let mut request = request;
+                        if request.preferred.is_some() {
+                            request.preferred = Some(other.clone());
+                        }
+                        self.resolve_try(other, request, direct, attempt + 1, switch_note(error.is_blocked()));
+                        return;
+                    }
+                }
+                let Some(resolving) = self.sources.resolving.as_mut() else { return };
                 let bad_key = matches!(&error, CoreError::RealDebrid(e) if e.kind == RdErrorKind::BadKey);
                 if resolving.direct && resolving.request.fallback_to_picker && !bad_key {
                     // The remembered source failed: let the user pick another.
@@ -430,7 +643,11 @@ impl Controller {
                     self.push_start();
                     return;
                 }
-                resolving.error = Some(error.to_string());
+                resolving.error = Some(if attempt > 1 {
+                    format!("None of the {attempt} copies tried would play. The last one: {error}")
+                } else {
+                    error.to_string()
+                });
                 self.push_start();
             }
         }
@@ -527,5 +744,14 @@ impl Controller {
             self.stop_playback(false);
             self.pop_screen();
         }
+    }
+}
+
+/// The start screen's line while another copy is tried.
+fn switch_note(blocked: bool) -> String {
+    if blocked {
+        "Real-Debrid blocked that copy, so Joshflix is trying another.".to_owned()
+    } else {
+        "That copy didn't work, so Joshflix is trying another.".to_owned()
     }
 }

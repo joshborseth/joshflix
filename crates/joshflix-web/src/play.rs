@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use joshflix_core::cinemeta::MetaDetail;
 use joshflix_core::realdebrid::ResolveProgress;
-use joshflix_core::sources::{RankedSources, Source, pick_for_binge};
+use joshflix_core::sources::{RankedSources, Source, alternatives, pick_for_binge, problem_key};
 use joshflix_core::store::{LastSource, WATCHED_FRACTION};
 use joshflix_core::{CoreError, VideoRef};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ const SESSION_IDLE: Duration = Duration::from_secs(3 * 3600);
 /// Most sessions running ffmpeg at once; the oldest stops first.
 const MAX_JOBS: usize = 4;
 /// Longest wait for one segment.
+/// Copies tried for one play before giving up (the chosen one included).
+const MAX_TRIES: u32 = 4;
 const SEGMENT_WAIT: Duration = Duration::from_secs(90);
 
 pub fn router() -> axum::Router<AppState> {
@@ -446,7 +448,7 @@ async fn prepare(state: &AppState, session: &Arc<Session>, source_id: Option<&st
             None => {
                 session.set(Phase::Resolving, "Finding the best source…", None);
                 let (sources, notices) = state.sources(video).await?;
-                let ranked = rank_for_web(sources.to_vec(), &session.caps);
+                let ranked = rank_for_web(state, video, sources.to_vec(), &session.caps);
                 // The release the previous episode played, when there is one.
                 let previous = state
                     .store()
@@ -463,14 +465,46 @@ async fn prepare(state: &AppState, session: &Arc<Session>, source_id: Option<&st
         },
     };
     *session.source.lock().expect("source") = Some(source.clone());
-    let url = resolve(state, session, &source).await.map_err(|e| match e {
-        CoreError::Cancelled => e,
-        e if source_id.is_none() && remembered.is_some() => {
-            tracing::warn!("remembered source failed: {e}");
-            CoreError::Invalid("That source isn't available anymore. Pick another one.".into())
-        }
-        e => e,
-    })?;
+    // A copy Real-Debrid won't serve (a takedown, a dead torrent): try the
+    // next instant copy, a few times, before giving up.
+    let mut source = source;
+    let mut attempt = 1;
+    let mut tried = std::collections::HashSet::new();
+    let url = loop {
+        let error = match resolve(state, session, &source).await {
+            Ok(url) => break url,
+            Err(e) => e,
+        };
+        let next = if error.is_source_problem() && attempt < MAX_TRIES {
+            tracing::warn!(session = %session.id, "source failed, trying another: {error}");
+            if error.is_blocked()
+                && let Err(e) = state.store().add_blocked_source(&problem_key(&video.video_id(), &source.info_hash))
+            {
+                tracing::warn!("saving a blocked source: {e}");
+            }
+            tried.insert(source.info_hash.clone());
+            let (sources, _) = state.sources(video).await?;
+            let ranked = rank_for_web(state, video, sources.to_vec(), &session.caps);
+            alternatives(&ranked, &source).into_iter().find(|s| !tried.contains(&s.info_hash)).cloned()
+        } else {
+            None
+        };
+        let Some(next) = next else {
+            return Err(match error {
+                CoreError::Cancelled => error,
+                e if attempt > 1 => CoreError::Invalid(format!("None of the {attempt} copies tried would play. The last one: {e}")),
+                e if source_id.is_none() && remembered.is_some() => {
+                    tracing::warn!("remembered source failed: {e}");
+                    CoreError::Invalid("That source isn't available anymore. Pick another one.".into())
+                }
+                e => e,
+            });
+        };
+        session.set(Phase::Resolving, "That copy didn't work. Trying another…", None);
+        *session.source.lock().expect("source") = Some(next.clone());
+        source = next;
+        attempt += 1;
+    };
     *session.url.lock().expect("url") = Some(url.clone());
     session.set(Phase::Probing, "Opening the stream…", None);
     let probe = probe(&state.config().ffprobe, &url).await?;

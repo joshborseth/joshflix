@@ -26,11 +26,26 @@ pub enum CoreError {
     Storage(String),
     #[error("{0}")]
     Invalid(String),
+    /// Comet answered with one of its status videos instead of the stream.
+    #[error("{0}")]
+    CometRefused(String),
     #[error("Cancelled")]
     Cancelled,
 }
 
 impl CoreError {
+    /// This copy can't be served, but another copy of the same title may be.
+    pub fn is_source_problem(&self) -> bool {
+        use crate::realdebrid::RdErrorKind::*;
+        matches!(self, Self::RealDebrid(e) if matches!(e.kind, Blocked | TorrentFailed | NoPlayableFile))
+    }
+
+    /// Real-Debrid refuses this file for good (a takedown or a blocked
+    /// hoster): worth remembering so it isn't offered again.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::RealDebrid(e) if e.kind == crate::realdebrid::RdErrorKind::Blocked)
+    }
+
     pub(crate) fn decode(service: &'static str, detail: impl ToString) -> Self {
         Self::Decode {
             service,

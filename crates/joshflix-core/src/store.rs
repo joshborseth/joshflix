@@ -34,6 +34,11 @@ const PROGRESS: TableDefinition<&str, &[u8]> = TableDefinition::new("progress");
 const CHANGES: TableDefinition<&str, &[u8]> = TableDefinition::new("changes");
 /// Sync bookkeeping counters.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Copies Real-Debrid refused (takedowns), by [`crate::sources::problem_key`],
+/// with when. Local to each device: not synced.
+const BLOCKED: TableDefinition<&str, u64> = TableDefinition::new("blocked_sources");
+/// Blocks are forgotten after this long, in case one was a passing error.
+const BLOCKED_FOR_MS: u64 = 90 * 24 * 3600 * 1000;
 const SETTINGS_KEY: &str = "settings";
 /// Last local sequence number handed out.
 const META_SEQ: &str = "seq";
@@ -251,6 +256,7 @@ impl Store {
         txn.open_table(PROGRESS)?;
         txn.open_table(CHANGES)?;
         txn.open_table(META)?;
+        txn.open_table(BLOCKED)?;
         txn.commit()?;
         let store = Self { db: Arc::new(db), continue_cache: Arc::default(), progress_generation: Arc::default() };
         store.stamp_existing()?;
@@ -330,6 +336,32 @@ impl Store {
         };
         txn.commit()?;
         Ok(settings)
+    }
+
+    // ---- blocked copies ----
+
+    /// Keys ([`crate::sources::problem_key`]) of the copies Real-Debrid
+    /// refused lately.
+    pub fn blocked_sources(&self) -> Result<std::collections::HashSet<String>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(BLOCKED)?;
+        let since = now().saturating_sub(BLOCKED_FOR_MS);
+        let mut keys = std::collections::HashSet::new();
+        for entry in table.iter()? {
+            let (key, at) = entry?;
+            if at.value() >= since {
+                keys.insert(key.value().to_owned());
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Remember that Real-Debrid refused this copy.
+    pub fn add_blocked_source(&self, key: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(BLOCKED)?.insert(key, now())?;
+        txn.commit()?;
+        Ok(())
     }
 
     // ---- My List ----
@@ -1111,6 +1143,22 @@ mod tests {
 
     fn pause() {
         std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+
+    #[test]
+    fn remembers_blocked_copies_and_forgets_old_ones() {
+        let (store, dir) = temp_store();
+        store.add_blocked_source("tt0369436|aaaa").unwrap();
+        assert!(store.blocked_sources().unwrap().contains("tt0369436|aaaa"));
+        {
+            let txn = store.db.begin_write().unwrap();
+            txn.open_table(BLOCKED).unwrap().insert("tt1|old", now() - BLOCKED_FOR_MS - 1).unwrap();
+            txn.commit().unwrap();
+        }
+        let blocked = store.blocked_sources().unwrap();
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert!(store.sync_outgoing().unwrap().1.is_empty(), "blocks don't sync");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

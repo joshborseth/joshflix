@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use joshflix_core::VideoRef;
-use joshflix_core::sources::{RankedSources, Source, pick_for_binge};
+use joshflix_core::sources::{Source, pick_for_binge};
 use joshflix_core::store::{LastSource, Progress};
 use joshflix_player::{EndReason, PlayerEvent, TrackKind};
 use slint::{Global, Model, ModelRc};
@@ -1031,9 +1031,9 @@ impl Controller {
         let Some(p) = self.player.as_ref() else { return };
         let Some(next) = p.next.request.as_ref().filter(|n| n.video.video_id() == video_id) else { return };
         let Some(found) = self.fresh_streams(video_id) else { return };
-        let ranked = RankedSources::rank(found.sources, &self.settings.filters, &self.caps);
-        if let Some(pick) = pick_for_binge(&ranked, Some(&p.source)).cloned() {
-            let video = next.video.clone();
+        let (video, previous) = (next.video.clone(), p.source.clone());
+        let ranked = self.rank_sources(&video, found.sources);
+        if let Some(pick) = pick_for_binge(&ranked, Some(&previous)).cloned() {
             self.resolve_ahead(&video, &pick);
         }
     }
@@ -1043,7 +1043,6 @@ impl Controller {
     fn autoplay(&mut self, request: PlayRequest, previous: Source) {
         let Some(comet) = self.comet() else { return };
         let video = request.video.clone();
-        let (filters, caps) = (self.settings.filters, self.caps);
         if let Some(p) = self.player.as_mut() {
             p.error = None;
         }
@@ -1051,11 +1050,12 @@ impl Controller {
         let generation = self.autoplay_generation;
         // Usually fetched while the next-episode card showed.
         let ahead = self.fresh_streams(&video.video_id());
+        let lookup = video.clone();
         self.spawn(
             async move {
                 match ahead {
                     Some(found) => Ok(found),
-                    None => comet.streams(&video).await,
+                    None => comet.streams(&lookup).await,
                 }
             },
             move |c, result| {
@@ -1064,7 +1064,8 @@ impl Controller {
                 return;
             }
             let pick = result.ok().and_then(|r| {
-                let ranked = RankedSources::rank(r.sources, &filters, &caps);
+                // Copies that failed before are left out.
+                let ranked = c.rank_sources(&video, r.sources);
                 pick_for_binge(&ranked, Some(&previous)).cloned()
             });
             match pick {

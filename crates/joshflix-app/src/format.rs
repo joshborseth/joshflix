@@ -110,6 +110,8 @@ pub fn hidden_label(reason: release::Hidden) -> &'static str {
         release::Hidden::HdrUnsupported => "HDR not supported",
         release::Hidden::AboveMaxResolution => "Above max resolution",
         release::Hidden::TooLarge => "Too large",
+        release::Hidden::Blocked => "Blocked by Real-Debrid",
+        release::Hidden::Failed => "Didn't play",
     }
 }
 

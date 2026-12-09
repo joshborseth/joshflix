@@ -32,6 +32,7 @@ Screenshots of the first desktop build are in [docs/screenshots](docs/screenshot
 - **Source picker.** A Stremio-style list ranked cached-first, then by quality and health, with badges (4K, Dolby Vision, HDR, REMUX, Atmos…), size, seeders and tracker.
   - **Match my TV** hides formats the screen can't show, and junk CAM and screener copies are hidden too. **Show N hidden sources** brings them back.
   - **Resume** reuses the last source automatically.
+  - **Copies that won't play.** Real-Debrid refuses some copies for good (takedowns; ElfHosted's Comet then answers with a "Couldn't start this stream" video, which the app never plays). When the list opens, the first three instant sources are checked in the background: those that work get a **Ready** badge and start at once, and blocked ones move behind **Show hidden sources** as "Blocked by Real-Debrid" (remembered for 90 days). If the chosen copy fails anyway, the app tries the next instant copy, same quality first, up to four copies in all, and says so on the start screen. Resume and the next episode skip copies known to be blocked. The web app does the same.
   - **Ready ahead:** while a detail page is open, the app fetches its sources (and those of the episode you rest on), so the picker opens filled, and resolves the Resume source's link, so Resume starts the video at once. The next episode's link is resolved while its card shows.
 - **Starting playback.** From the moment a stream is chosen until its first frame, one screen shows the title, episode and resume point over the backdrop, with the step it's on (getting the stream, opening it, buffering), Real-Debrid and buffering percentages, and a hint when a file is slow. Errors show there too: OK tries again, Back offers other sources. It dissolves into the video.
 - **Player.**
@@ -78,6 +79,7 @@ Useful environment variables (desktop only):
 | `JOSHFLIX_RD_KEY` | Skip onboarding with this Real-Debrid key. |
 | `JOSHFLIX_SERVER_URL` | Relay base URL (default `http://127.0.0.1:8788`). Android release builds take it at build time: see [android/README.md](android/README.md#relay-url). |
 | `JOSHFLIX_COMET_URL` | Point at a different Comet instance, for example a local mock. |
+| `JOSHFLIX_RD_API_BASE` | Point at a mock Real-Debrid API, for example to test copies it refuses. |
 | `JOSHFLIX_DISPLAY=sdr1080` | Pretend the screen is a 1080p SDR TV, to test **Match my TV**. |
 | `JOSHFLIX_HWDEC`, `JOSHFLIX_MPV_LOG=v` | Override mpv's hardware decoding and log level. |
 | `JOSHFLIX_COMET_URL` on a TV or emulator | With `JOSHFLIX_RD_KEY`, test playback against a mock Comet that lists local files (Comet's JSON: a cached `[RD⚡]` name, a 40-hex `bingeGroup` hash, and a playback URL that redirects to the file). |
