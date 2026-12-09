@@ -4,6 +4,7 @@
 #
 #   deploy/web/deploy.sh [ssh-host]
 #
+# The host `local` installs on this machine, building from this checkout.
 # Without an argument the host comes from JOSHFLIX_WEB_HOST, in the environment
 # or in the gitignored .local/relay.env. The relay that builds the browse rows
 # comes from JOSHFLIX_RELAY_URL, or the TV's JOSHFLIX_SERVER_URL in
@@ -27,24 +28,32 @@ case "$relay" in
   ''|http://*|https://*) ;;
   *) echo "the relay URL must start with http:// or https://" >&2; exit 2 ;;
 esac
-remote_src='code/joshflix'
 
 echo "==> building the browser app"
 (cd "$root/web" && pnpm install --frozen-lockfile && pnpm build)
 
-echo "==> copying the source to $host"
-ssh "$host" "mkdir -p $remote_src"
-rsync -a --delete \
-  --exclude target --exclude .local --exclude .git --exclude dist \
-  --exclude web/node_modules --exclude 'web/.vite' \
-  "$root/" "$host:$remote_src/"
-rsync -a --delete "$root/web/dist/" "$host:.local/share/joshflix-web/dist/"
+if [ "$host" = local ]; then
+  src="$root"
+  mkdir -p "$HOME/.local/share/joshflix-web"
+  rsync -a --delete "$root/web/dist/" "$HOME/.local/share/joshflix-web/dist/"
+  on_host() { bash -se; }
+else
+  src='code/joshflix'
+  echo "==> copying the source to $host"
+  ssh "$host" "mkdir -p $src"
+  rsync -a --delete \
+    --exclude target --exclude .local --exclude .git --exclude dist \
+    --exclude web/node_modules --exclude 'web/.vite' \
+    "$root/" "$host:$src/"
+  rsync -a --delete "$root/web/dist/" "$host:.local/share/joshflix-web/dist/"
+  on_host() { ssh "$host" bash -se; }
+fi
 
 echo "==> building and installing on $host"
-ssh "$host" bash -se <<REMOTE
+on_host <<REMOTE
 set -euo pipefail
 export PATH="\$HOME/.cargo/bin:\$PATH"
-cd "$remote_src"
+cd "$src"
 cargo build --release -p joshflix-web
 install -D -m 0755 target/release/joshflix-web "\$HOME/.local/bin/joshflix-web"
 install -D -m 0644 deploy/web/joshflix-web.service "\$HOME/.config/systemd/user/joshflix-web.service"
@@ -66,4 +75,8 @@ systemctl --user restart joshflix-web
 sleep 1
 systemctl --user --no-pager --lines=5 status joshflix-web
 REMOTE
-echo "==> done: https://$host.<tailnet>.ts.net"
+if [ "$host" = local ]; then
+  echo "==> done: https://$(hostname).<tailnet>.ts.net"
+else
+  echo "==> done: https://$host.<tailnet>.ts.net"
+fi

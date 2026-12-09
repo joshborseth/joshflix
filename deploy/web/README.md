@@ -30,7 +30,7 @@ The server runs as an ordinary user on an always-on Linux machine on the home LA
 deploy/web/deploy.sh <ssh-host>
 ```
 
-`JOSHFLIX_WEB_HOST=<ssh-host>` in the environment or in `.local/relay.env` saves typing the host.
+`JOSHFLIX_WEB_HOST=<ssh-host>` in the environment or in `.local/relay.env` saves typing the host. The host `local` installs on the machine you run it on, building from your checkout instead of copying it over ssh.
 
 The script builds `web/dist`, copies the source to `~/code/joshflix` on the host, builds `joshflix-web` in release mode there, installs it to `~/.local/bin`, installs the user unit, and restarts it. On the first run it creates `~/.config/joshflix-web/env` with a random `JOSHFLIX_SYNC_TOKEN`. Every run writes the relay's URL there as `JOSHFLIX_RELAY_URL`.
 
