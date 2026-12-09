@@ -23,7 +23,7 @@ Build and publish from the main checkout. Its `.local/` holds the release keysto
 
 ## Web app
 
-The web app is `crates/joshflix-web` (Rust, axum) plus `web/` (Foldkit on Effect; read its `web/AGENTS.md` and `web/API.md`). It runs on a separate home server (`JOSHFLIX_WEB_HOST` in the main checkout's `.local/relay.env`), behind `tailscale serve`; deploy with `deploy/web/deploy.sh` ([deploy/web/README.md](deploy/web/README.md)). It shares `joshflix-core`'s `Store` with the TV, so Continue Watching, Mark as watched and Up next behave the same in both.
+The web app is `crates/joshflix-web` (Rust, axum) plus `web/` (Foldkit on Effect; read its `web/AGENTS.md` and `web/API.md`). It runs on the same machine as the relay, behind `tailscale serve`; deploy with `deploy/web/deploy.sh` (`JOSHFLIX_WEB_HOST=local` in the main checkout's `.local/relay.env` builds and installs it here) ([deploy/web/README.md](deploy/web/README.md)). It shares `joshflix-core`'s `Store` with the TV, so Continue Watching, Mark as watched and Up next behave the same in both.
 
 Sync: every progress, My List and recent-searches write in `Store` notes a change (`changes` table); `joshflix_core::sync` sends them and applies the server's newer ones. Keep new writes to those tables inside `Store` so they get noted. Searches change only through `Store::set_recent_searches` (or `update_settings`); `save_settings` leaves them alone so an old settings copy can't undo a sync.
 
