@@ -19,8 +19,8 @@
 //!    picture to [`screen`], which streams the color it reads as
 //!    ([`palette`]) on a read-only WebSocket for the house lights.
 //! 5. **Catalogs.** [`catalogs`] builds the TV's browse rows (trending,
-//!    critically acclaimed, classic rom-coms, popular on each streaming
-//!    service) from keyless sources and serves them in Cinemeta's format.
+//!    critically acclaimed, classic rom-coms, Christmas movies, popular on
+//!    each streaming service) from keyless sources and serves them in Cinemeta's format.
 //!
 //! # Design
 //!

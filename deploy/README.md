@@ -14,6 +14,7 @@
   - **Trending shows:** those services' most popular shows, interleaved. Only shows still running or from the last two years, without reality, talk, news or game shows.
   - **Critically acclaimed:** Wikidata. Movies: Best Picture winners and nominees and Palme d'Or winners since 1970. Shows: Emmy and Golden Globe winners and nominees for best series since 1990, rated 7.0 or more. The best known (most Wikipedia languages), shuffled daily.
   - **Classic rom-coms:** the hand-picked list in `crates/joshflix-relay/src/catalogs/romcoms.txt`, shuffled daily. Add a title by its IMDb ID.
+  - **Christmas movies:** the hand-picked films and TV specials in `crates/joshflix-relay/src/catalogs/christmas.txt`, shuffled daily. Add a title by its IMDb ID.
 
   Every title is looked up in Cinemeta for its artwork, description and rating. Lookups are kept in `catalogs/meta/` for a week; built catalogs are saved in `catalogs/` and rebuilt when old (6 hours for trending and the services, a day for the rest). A source that fails keeps the last good copy; a catalog that was never built tries again every two minutes. The first start takes about a minute to build everything; until then a catalog answers 503.
 

@@ -26,7 +26,8 @@ pub struct Config {
     pub comet_url: Option<String>,
     pub rd_api_base: Option<String>,
     /// The Joshflix relay, which builds the browse rows (trending, acclaimed,
-    /// rom-coms, streaming services). Without it those rows are left out.
+    /// rom-coms, Christmas movies, streaming services). Without it those rows
+    /// are left out.
     pub relay_url: Option<String>,
 }
 

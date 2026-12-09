@@ -228,13 +228,17 @@ struct HomeQuery {
     kind: Option<String>,
 }
 
-/// The rows a page shows, in order: (title, kind, catalog, genre). The same
-/// as the TV's: the relay builds the first ones (trending, acclaimed, rom-coms,
-/// each streaming service's most popular); Cinemeta serves New and the genres.
-fn home_rows(kind: Option<MediaKind>, year: &str) -> Vec<(String, MediaKind, CatalogId, Option<String>)> {
+/// The rows a page shows on `today` (`YYYY-MM-DD`), in order: (title, kind,
+/// catalog, genre). The same as the TV's: the relay builds the first ones
+/// (trending, acclaimed, rom-coms, Christmas movies, each streaming service's
+/// most popular); Cinemeta serves New and the genres. Christmas movies are on
+/// Home and lead Movies only in the Christmas season.
+fn home_rows(kind: Option<MediaKind>, today: &str) -> Vec<(String, MediaKind, CatalogId, Option<String>)> {
     use CatalogId::{Relay, Top, Year};
     use MediaKind::{Movie, Series};
     use joshflix_protocol::catalogs as lists;
+    let year = &today[..4];
+    let christmas = lists::christmas_season(today);
     let row = |title: &str, kind, catalog, genre: Option<&str>| (title.to_owned(), kind, catalog, genre.map(str::to_owned));
     let services = [
         (lists::NETFLIX, "Netflix"),
@@ -243,24 +247,39 @@ fn home_rows(kind: Option<MediaKind>, year: &str) -> Vec<(String, MediaKind, Cat
         (lists::PRIME_VIDEO, "Prime Video"),
         (lists::APPLE_TV, "Apple TV+"),
     ];
+    let christmas_row = || row("Christmas Movies", Movie, Relay(lists::CHRISTMAS), None);
     match kind {
-        None => vec![
-            row("Trending Movies", Movie, Relay(lists::TRENDING), None),
-            row("Trending Shows", Series, Relay(lists::TRENDING), None),
-            row("Critically Acclaimed Movies", Movie, Relay(lists::ACCLAIMED), None),
-            row("Classic Rom-Coms", Movie, Relay(lists::ROMCOM), None),
-            row("Award-Winning Shows", Series, Relay(lists::ACCLAIMED), None),
-            row("Popular Shows on Netflix", Series, Relay(lists::NETFLIX), None),
-            row("Popular Shows on HBO Max", Series, Relay(lists::HBO_MAX), None),
-            row("Popular Movies on Netflix", Movie, Relay(lists::NETFLIX), None),
-            row(&format!("New in {year}: Movies"), Movie, Year, Some(year)),
-        ],
+        None => {
+            let mut rows = Vec::new();
+            if christmas {
+                rows.push(christmas_row());
+            }
+            rows.extend([
+                row("Trending Movies", Movie, Relay(lists::TRENDING), None),
+                row("Trending Shows", Series, Relay(lists::TRENDING), None),
+                row("Critically Acclaimed Movies", Movie, Relay(lists::ACCLAIMED), None),
+                row("Classic Rom-Coms", Movie, Relay(lists::ROMCOM), None),
+                row("Award-Winning Shows", Series, Relay(lists::ACCLAIMED), None),
+                row("Popular Shows on Netflix", Series, Relay(lists::NETFLIX), None),
+                row("Popular Shows on HBO Max", Series, Relay(lists::HBO_MAX), None),
+                row("Popular Movies on Netflix", Movie, Relay(lists::NETFLIX), None),
+                row(&format!("New in {year}: Movies"), Movie, Year, Some(year)),
+            ]);
+            rows
+        }
         Some(kind) => {
             let movies = kind == Movie;
-            let mut rows = vec![row(if movies { "Trending Movies" } else { "Trending Shows" }, kind, Relay(lists::TRENDING), None)];
+            let mut rows = Vec::new();
+            if movies && christmas {
+                rows.push(christmas_row());
+            }
+            rows.push(row(if movies { "Trending Movies" } else { "Trending Shows" }, kind, Relay(lists::TRENDING), None));
             if movies {
                 rows.push(row("Critically Acclaimed", kind, Relay(lists::ACCLAIMED), None));
                 rows.push(row("Classic Rom-Coms", kind, Relay(lists::ROMCOM), None));
+                if !christmas {
+                    rows.push(christmas_row());
+                }
             } else {
                 rows.push(row("Award-Winning Shows", kind, Relay(lists::ACCLAIMED), None));
             }
@@ -285,9 +304,9 @@ struct Home {
 
 async fn home(State(state): State<AppState>, Query(query): Query<HomeQuery>) -> ApiResult<Response> {
     let kind = query.kind.as_deref().map(parse_kind).transpose()?;
-    let year = views::today()[..4].to_owned();
+    let today = views::today();
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, (title, kind, catalog, genre)) in home_rows(kind, &year).into_iter().enumerate() {
+    for (index, (title, kind, catalog, genre)) in home_rows(kind, &today).into_iter().enumerate() {
         let cinemeta = if catalog.is_relay() {
             // Without a relay, its rows are left out.
             let Some(lists) = state.inner.lists.clone() else { continue };
@@ -565,14 +584,27 @@ mod tests {
 
     #[test]
     fn pages_lead_with_the_relay_rows_and_titles_are_unique() {
-        for kind in [None, Some(MediaKind::Movie), Some(MediaKind::Series)] {
-            let rows = home_rows(kind, "2026");
-            assert!(rows[0].2.is_relay(), "{kind:?} starts with {}", rows[0].0);
-            let titles: std::collections::HashSet<_> = rows.iter().map(|r| &r.0).collect();
-            assert_eq!(titles.len(), rows.len(), "{kind:?} repeats a title");
-            assert!(rows.iter().all(|r| kind.is_none_or(|k| k == r.1)));
+        for today in ["2026-07-04", "2026-12-08"] {
+            for kind in [None, Some(MediaKind::Movie), Some(MediaKind::Series)] {
+                let rows = home_rows(kind, today);
+                assert!(rows[0].2.is_relay(), "{kind:?} starts with {}", rows[0].0);
+                let titles: std::collections::HashSet<_> = rows.iter().map(|r| &r.0).collect();
+                assert_eq!(titles.len(), rows.len(), "{kind:?} repeats a title");
+                assert!(rows.iter().all(|r| kind.is_none_or(|k| k == r.1)));
+            }
+            let shows = home_rows(Some(MediaKind::Series), today);
+            assert!(!shows.iter().any(|r| r.2 == CatalogId::Relay(joshflix_protocol::catalogs::ROMCOM)));
+            assert!(!shows.iter().any(|r| r.2 == CatalogId::Relay(joshflix_protocol::catalogs::CHRISTMAS)));
         }
-        let shows = home_rows(Some(MediaKind::Series), "2026");
-        assert!(!shows.iter().any(|r| r.2 == CatalogId::Relay(joshflix_protocol::catalogs::ROMCOM)));
+    }
+
+    #[test]
+    fn christmas_movies_lead_in_the_season_and_stay_on_movies_all_year() {
+        use joshflix_protocol::catalogs::CHRISTMAS;
+        let position = |kind, today| home_rows(kind, today).iter().position(|r| r.2 == CatalogId::Relay(CHRISTMAS));
+        assert_eq!(position(None, "2026-12-08"), Some(0));
+        assert_eq!(position(None, "2026-07-04"), None);
+        assert_eq!(position(Some(MediaKind::Movie), "2026-12-08"), Some(0));
+        assert!(position(Some(MediaKind::Movie), "2026-07-04").is_some_and(|p| p > 0));
     }
 }

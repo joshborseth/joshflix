@@ -12,8 +12,9 @@
 //! 4. **Screen colors.** While a video plays, the TV posts a tiny copy of the
 //!    picture; the relay streams the color it reads as to the house lights.
 //! 5. **Catalogs.** The relay builds the TV's browse rows (trending, critically
-//!    acclaimed, classic rom-coms, popular on each streaming service) from
-//!    keyless sources once a day and serves them in Cinemeta's format.
+//!    acclaimed, classic rom-coms, Christmas movies, popular on each streaming
+//!    service) from keyless sources once a day and serves them in Cinemeta's
+//!    format.
 //!
 //! Endpoints (all JSON unless noted):
 //!
@@ -74,12 +75,21 @@ pub mod catalogs {
     pub const ACCLAIMED: &str = "acclaimed";
     /// Movies only: a hand-picked list of classic romantic comedies. Shuffled daily.
     pub const ROMCOM: &str = "romcom";
+    /// Movies only: a hand-picked list of Christmas films and TV specials. Shuffled daily.
+    pub const CHRISTMAS: &str = "christmas";
     /// Popular on each streaming service (US), movies and shows.
     pub const NETFLIX: &str = "netflix";
     pub const HBO_MAX: &str = "hbo-max";
     pub const DISNEY_PLUS: &str = "disney-plus";
     pub const PRIME_VIDEO: &str = "prime-video";
     pub const APPLE_TV: &str = "apple-tv";
+
+    /// Whether `date` (`YYYY-MM-DD`) is in the Christmas season, 15 November
+    /// to 31 December: Home shows Christmas movies then, and Movies puts them
+    /// first.
+    pub fn christmas_season(date: &str) -> bool {
+        date.get(5..10).is_some_and(|month_day| month_day >= "11-15")
+    }
 }
 
 /// Response to `POST /api/v1/pairings`.
@@ -297,6 +307,17 @@ pub struct SyncResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn christmas_season_runs_from_mid_november_to_new_year() {
+        use catalogs::christmas_season;
+        for date in ["2026-11-15", "2026-12-08", "2026-12-25", "2026-12-31"] {
+            assert!(christmas_season(date), "{date}");
+        }
+        for date in ["2026-01-01", "2026-07-04", "2026-11-14", "2026-10-31", ""] {
+            assert!(!christmas_season(date), "{date}");
+        }
+    }
 
     #[test]
     fn picks_first_supported_abi() {

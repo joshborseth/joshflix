@@ -50,7 +50,7 @@ pub use settings::VERSION_NAME;
 pub struct Services {
     pub http: Http,
     pub cinemeta: Cinemeta,
-    /// The relay's catalogs (trending, acclaimed, rom-coms, streaming services).
+    /// The relay's catalogs (trending, acclaimed, rom-coms, Christmas movies, streaming services).
     pub lists: Cinemeta,
     pub subtitles: OpenSubtitles,
     pub store: Store,

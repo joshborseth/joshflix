@@ -11,6 +11,7 @@
 //! | Popular on Netflix, HBO Max, Disney+, Prime Video, Apple TV+ | The public "Streaming Catalogs" service for Stremio |
 //! | Critically acclaimed | Wikidata: Best Picture winners and nominees and Palme d'Or winners since 1970; Emmy and Golden Globe winners and nominees for best series since 1990. The 150 best known (most Wikipedia languages), shuffled daily |
 //! | Classic rom-coms | `catalogs/romcoms.txt`, picked by hand, shuffled daily |
+//! | Christmas movies | `catalogs/christmas.txt`, films and TV specials picked by hand, shuffled daily |
 //!
 //! None of them needs an account or a key. Every title is looked up in
 //! Cinemeta, which supplies the artwork, description and rating the TV shows
@@ -71,6 +72,7 @@ const KEPT_FIELDS: &[&str] = &[
 ];
 
 const ROMCOMS: &str = include_str!("catalogs/romcoms.txt");
+const CHRISTMAS: &str = include_str!("catalogs/christmas.txt");
 
 /// Best Picture winners and nominees and Palme d'Or winners since 1970, best known first.
 const ACCLAIMED_MOVIES_SPARQL: &str = r#"SELECT ?imdb (MAX(?n) AS ?links) WHERE {
@@ -183,6 +185,7 @@ pub enum List {
     Trending,
     Acclaimed,
     RomCom,
+    Christmas,
     Popular(Service),
 }
 
@@ -192,6 +195,7 @@ impl List {
             Self::Trending => ids::TRENDING,
             Self::Acclaimed => ids::ACCLAIMED,
             Self::RomCom => ids::ROMCOM,
+            Self::Christmas => ids::CHRISTMAS,
             Self::Popular(service) => service.id(),
         }
     }
@@ -199,13 +203,13 @@ impl List {
     fn max_age(self) -> Duration {
         match self {
             Self::Trending | Self::Popular(_) => Duration::from_secs(6 * 3600),
-            Self::Acclaimed | Self::RomCom => Duration::from_secs(24 * 3600),
+            Self::Acclaimed | Self::RomCom | Self::Christmas => Duration::from_secs(24 * 3600),
         }
     }
 
     /// Lists of classics: the same titles every day, so they're shuffled.
     fn shuffled(self) -> bool {
-        matches!(self, Self::Acclaimed | Self::RomCom)
+        matches!(self, Self::Acclaimed | Self::RomCom | Self::Christmas)
     }
 }
 
@@ -220,6 +224,7 @@ pub fn all() -> Vec<(Kind, List)> {
         all.push((kind, List::Acclaimed));
     }
     all.push((Kind::Movie, List::RomCom));
+    all.push((Kind::Movie, List::Christmas));
     all
 }
 
@@ -346,7 +351,8 @@ impl Catalogs {
                 let query = if kind == Kind::Movie { ACCLAIMED_MOVIES_SPARQL } else { ACCLAIMED_SHOWS_SPARQL };
                 self.wikidata(query).await?
             }
-            List::RomCom => romcoms(),
+            List::RomCom => hand_picked(ROMCOMS),
+            List::Christmas => hand_picked(CHRISTMAS),
         };
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -589,10 +595,9 @@ fn sparql_imdb_ids(answer: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The IDs in `romcoms.txt`.
-fn romcoms() -> Vec<String> {
-    ROMCOMS
-        .lines()
+/// The IDs in a hand-picked list (`romcoms.txt`, `christmas.txt`).
+fn hand_picked(list: &str) -> Vec<String> {
+    list.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| line.split_whitespace().next())
@@ -715,13 +720,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn romcoms_are_all_imdb_ids() {
-        let ids = romcoms();
-        assert!(ids.len() >= 60, "{} rom-coms", ids.len());
-        assert_eq!(dedupe(ids.clone()).len(), ids.len(), "a rom-com is listed twice");
-        // Every non-comment line yields an ID.
-        let lines = ROMCOMS.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
-        assert_eq!(lines, ids.len());
+    fn hand_picked_lists_are_all_imdb_ids() {
+        for (name, list) in [("romcoms.txt", ROMCOMS), ("christmas.txt", CHRISTMAS)] {
+            let ids = hand_picked(list);
+            assert!(ids.len() >= 60, "{name}: {} titles", ids.len());
+            assert!(ids.len() <= MAX_TITLES, "{name}: {} titles, more than a catalog keeps", ids.len());
+            assert_eq!(dedupe(ids.clone()).len(), ids.len(), "{name} lists a title twice");
+            // Every non-comment line yields an ID.
+            let lines = list.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+            assert_eq!(lines, ids.len(), "{name}");
+        }
     }
 
     #[test]
@@ -731,6 +739,8 @@ mod tests {
         assert_eq!(routes.len(), all.len());
         assert_eq!(find("movie", "romcom"), Some((Kind::Movie, List::RomCom)));
         assert_eq!(find("series", "romcom"), None);
+        assert_eq!(find("movie", "christmas"), Some((Kind::Movie, List::Christmas)));
+        assert_eq!(find("series", "christmas"), None);
         assert_eq!(find("series", "hbo-max"), Some((Kind::Series, List::Popular(Service::HboMax))));
         assert_eq!(find("tv", "trending"), None);
         // Trending shows are built after the services they draw on.

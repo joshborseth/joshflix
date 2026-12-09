@@ -300,11 +300,14 @@ impl BrowseCtl {
 }
 
 /// Row plan for each section. The relay builds the first rows (trending,
-/// acclaimed, rom-coms, each streaming service's most popular); Cinemeta
-/// serves "New" and the genre rows.
+/// acclaimed, rom-coms, Christmas movies, each streaming service's most
+/// popular); Cinemeta serves "New" and the genre rows. Christmas movies are on
+/// Home and lead Movies only in the Christmas season.
 fn plan(section: Section) -> Vec<RowCtl> {
     use joshflix_protocol::catalogs as lists;
-    let year = format::current_year().to_string();
+    let today = format::today();
+    let year = &today[..4];
+    let christmas = lists::christmas_season(&today);
     let q = |kind, catalog| CatalogQuery::new(kind, catalog);
     let relay = |kind, list| RowSource::Catalog(CatalogQuery::new(kind, CatalogId::Relay(list)));
     let services = [
@@ -319,6 +322,9 @@ fn plan(section: Section) -> Vec<RowCtl> {
         Section::Home => {
             rows.push(RowCtl::new("Continue Watching", RowSource::ContinueWatching));
             rows.push(RowCtl::new("My List", RowSource::MyList));
+            if christmas {
+                rows.push(RowCtl::new("Christmas Movies", relay(MediaKind::Movie, lists::CHRISTMAS)));
+            }
             rows.push(RowCtl::new("Trending Movies", relay(MediaKind::Movie, lists::TRENDING)));
             rows.push(RowCtl::new("Trending Shows", relay(MediaKind::Series, lists::TRENDING)));
             rows.push(RowCtl::new("Critically Acclaimed Movies", relay(MediaKind::Movie, lists::ACCLAIMED)));
@@ -327,22 +333,29 @@ fn plan(section: Section) -> Vec<RowCtl> {
             rows.push(RowCtl::new("Popular Shows on Netflix", relay(MediaKind::Series, lists::NETFLIX)));
             rows.push(RowCtl::new("Popular Shows on HBO Max", relay(MediaKind::Series, lists::HBO_MAX)));
             rows.push(RowCtl::new("Popular Movies on Netflix", relay(MediaKind::Movie, lists::NETFLIX)));
-            rows.push(RowCtl::new(format!("New in {year}: Movies"), RowSource::Catalog(q(MediaKind::Movie, CatalogId::Year).genre(&year))));
+            rows.push(RowCtl::new(format!("New in {year}: Movies"), RowSource::Catalog(q(MediaKind::Movie, CatalogId::Year).genre(year))));
         }
         Section::Movies | Section::Shows => {
             let movies = section == Section::Movies;
             let kind = if movies { MediaKind::Movie } else { MediaKind::Series };
+            let christmas_row = || RowCtl::new("Christmas Movies", relay(kind, lists::CHRISTMAS));
+            if movies && christmas {
+                rows.push(christmas_row());
+            }
             rows.push(RowCtl::new(if movies { "Trending Movies" } else { "Trending Shows" }, relay(kind, lists::TRENDING)));
             if movies {
                 rows.push(RowCtl::new("Critically Acclaimed", relay(kind, lists::ACCLAIMED)));
                 rows.push(RowCtl::new("Classic Rom-Coms", relay(kind, lists::ROMCOM)));
+                if !christmas {
+                    rows.push(christmas_row());
+                }
             } else {
                 rows.push(RowCtl::new("Award-Winning Shows", relay(kind, lists::ACCLAIMED)));
             }
             for (list, service) in services {
                 rows.push(RowCtl::new(format!("Popular on {service}"), relay(kind, list)));
             }
-            rows.push(RowCtl::new(format!("New in {year}"), RowSource::Catalog(q(kind, CatalogId::Year).genre(&year))));
+            rows.push(RowCtl::new(format!("New in {year}"), RowSource::Catalog(q(kind, CatalogId::Year).genre(year))));
             for genre in ["Action", "Comedy", "Drama", "Sci-Fi", "Thriller", "Crime", "Animation", "Horror", "Documentary", "Romance", "Family", "Fantasy"] {
                 rows.push(RowCtl::new(genre, RowSource::Catalog(q(kind, CatalogId::Top).genre(genre))));
             }

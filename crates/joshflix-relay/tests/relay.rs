@@ -1084,7 +1084,12 @@ async fn builds_and_serves_catalogs() {
     let page = ids(get("/catalog/movie/romcom/genre=Drama&skip=20.json").await.expect("page").json().await.expect("json"));
     assert_eq!(page, romcoms[20..]);
 
-    for path in ["/catalog/series/romcom.json", "/catalog/tv/trending.json", "/catalog/movie/trending", "/catalog/movie/../updates.json"] {
+    // Christmas movies: the other hand-picked list.
+    let christmas = ids(get("/catalog/movie/christmas.json").await.expect("christmas").json().await.expect("json"));
+    assert!(christmas.len() >= 60, "{} Christmas movies", christmas.len());
+    assert!(christmas.contains(&"tt0038650".to_owned()), "It's a Wonderful Life is missing");
+
+    for path in ["/catalog/series/romcom.json", "/catalog/series/christmas.json", "/catalog/tv/trending.json", "/catalog/movie/trending", "/catalog/movie/../updates.json"] {
         let r = get(path).await.expect("missing");
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
     }
